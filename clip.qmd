@@ -1,0 +1,1705 @@
+---
+title: "CLIP: learning which caption goes with which photo"
+description: |
+  Two frozen models, two small matrices and a temperature, built up one step
+  at a time until a photo picks out its own caption from thousands.
+date: 2026-12-19
+image: figs/thumbnail.png
+categories: [contrastive learning, multimodal, PyTorch]
+format:
+  html:
+    code-fold: true
+    code-summary: "Show the code"
+    toc: true
+    code-overflow: wrap
+    fig-responsive: true
+    html-math-method: katex   # MathJax 4 sliced every glyph in desktop Safari
+    # wide equations scroll sideways instead of spilling off a phone screen
+    include-in-header:
+      text: |
+        <style>
+          img { max-width: 100%; height: auto; }
+          pre, pre code { white-space: pre-wrap; word-break: break-word; }
+          .katex-display { overflow-x: auto; overflow-y: hidden; padding: 0.2em 0; }
+        </style>
+execute:
+  echo: false        # only the CLIP model code is shown
+jupyter: python3
+---
+
+After learning transformers it seemed interesting to see how they apply to
+different modalities, and I was kind of curious about how you'd actually
+combine them. CLIP was essentially the first step in that direction.
+
+I first studied CLIP last year in the Machine Learning Institute's
+residency, where my [image captioning project](https://roshbeed.com/posts/2026-06-29-image-captioning/)
+used a frozen CLIP image encoder ready-made. But I didn't understand it at
+this level until last week, when we did a deep dive into how CLIP itself
+gets trained.
+
+I presented it on a whiteboard in a study session, and some of the
+questions in the dropdowns below came from that.
+
+## The problem
+
+I think it's very easy to just look at these mechanisms and read the maths
+and be like, "Okay, I understand how it works." But the challenge is
+understanding what the problem was that it was trying to solve.
+
+Say I want to type "a dog running on a beach" and get back photos of dogs
+on beaches, out of a pile of photos nobody has labelled. Or I show it a
+photo and ask "cat, dog or plane?" without ever training a cat/dog/plane
+classifier.
+
+We have two different models of two different modalities, and we want
+the same concept, like a dog, to end up close together across both of them.
+They don't have to end up at exactly the same point. The photo of a dog
+just has to be closer to "a dog" than to any other caption, and then it's
+all just finding the nearest point, right? That's called **nearest
+neighbour search**.
+
+And good models already exist for each side. An image model puts dog photos
+near each other, and a text model puts "a dog runs" near "a puppy is
+running". But each
+one has its own coordinates, so you can't just compare a dog photo's vector
+with the vector for "a dog".
+
+So how do you get two models that kind of speak different languages to put
+the same idea close together? I'm going to work through it one step at a
+time on the real thing: a real image model and a real text model, both
+frozen, on real photos and their captions. And I'm only going to name things once I actually get them,
+so I'm labelling things I already understand rather than looking at labels
+and then trying to understand what they mean.
+
+```{python}
+import math
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import matplotlib.pyplot as plt
+
+torch.manual_seed(0)
+torch.set_printoptions(precision=2, sci_mode=False, linewidth=120)
+# One colour scheme for every figure
+SCORES, PROBS = "RdBu_r", "Reds"
+MAIN, OTHER, REF = "#b2182b", "#2166ac", "black"
+PHOTO, CAPTION, BOTH = "#f4a582", "#92c5de", "#d9d9d9"
+COLORS = ["tab:red", "tab:blue", "tab:green", "tab:orange", "tab:purple"]
+NAMES = ["dog", "pizza", "giraffe", "train", "skier"]
+
+torch.set_grad_enabled(False)   # no training until the end, so skip gradient bookkeeping
+
+def show(mats, titles, vmin=None, vmax=None, cmap=SCORES):
+    """Plot a row of N x N matrices with the diagonal (the true pairs) outlined."""
+    fig, axes = plt.subplots(1, len(mats), figsize=(3.6 * len(mats), 3.2), squeeze=False)
+    for ax, m, t in zip(axes[0], mats, titles):
+        im = ax.imshow(m.detach(), vmin=vmin, vmax=vmax, cmap=cmap)
+        for k in range(m.shape[0]):
+            ax.add_patch(plt.Rectangle((k - .5, k - .5), 1, 1, fill=False, lw=1.2, ec="k"))
+        ax.set_title(t); ax.set_xlabel("caption"); ax.set_ylabel("photo")
+        fig.colorbar(im, ax=ax, shrink=0.8)
+    plt.tight_layout(); plt.show()
+```
+
+The pictures follow the same five test photos the whole way through, each
+with one of its captions. Test photos are never used in training, and
+neither are their captions. Each photo is a circle with a solid line and
+each caption is a triangle with a dashed line.
+
+::: {.callout-tip collapse="true" title="How do you draw hundreds of numbers on a flat circle?"}
+
+The vectors have hundreds of numbers, and to draw them I squash them down to
+the flat plane (through the origin) that fits them best. That bends the
+angles a bit, so read the pictures as roughly where things point. Any number
+written on a picture is the real one, worked out on the full vectors.
+
+:::
+
+```{python}
+#| code-summary: "Code for the pictures"
+from matplotlib.lines import Line2D
+
+# ---------- one running example: 5 real test photos and one caption each ----------
+# COCO test set (DINOv2-giant CLS + patch average, Qwen3-Embedding-8B) and the run, from scripts/embed_coco.py and
+# scripts/train_post.py. Only the 5,000 test photos are kept here.
+from pathlib import Path
+E, RUN = torch.load("data/coco/post_emb.pt"), torch.load("data/coco/run.pt")
+E["txt"] = E["txt"].float()
+ix = E["pick"]                                                # one test photo per word in NAMES
+PICK = [Path(E["names"][i]).name for i in ix]
+real_img, real_txt = E["img"][ix], E["txt"][ix, 0]           # (5, 3072) and (5, 4096), straight from the models
+D_IMG, D_TXT = E["img"].shape[1], E["txt"].shape[-1]        # 3072 and 4096
+CAPS = [E["caps"][i][0] for i in ix]
+
+def projections(state):
+    return state["W_i.weight"].T, state["W_t.weight"].T       # (3072, 256) and (4096, 256)
+W_i_real, W_t_real = projections(RUN["state"])              # after training
+W_i_init, W_t_init = projections(RUN["untrained_state"])    # the random start
+SCALE = RUN["state"]["t"].exp().item()                      # learned e^t (1 / temperature)
+
+emb_img, emb_txt = real_img @ W_i_real, real_txt @ W_t_real                      # (5, 256)
+S5 = F.normalize(emb_img, dim=-1) @ F.normalize(emb_txt, dim=-1).T               # real cosines, trained
+S5_rnd = F.normalize(real_img @ W_i_init, dim=-1) @ F.normalize(real_txt @ W_t_init, dim=-1).T
+
+# ---------- squashing to 2-D for the pictures ----------
+# The plane through the origin that best fits the vectors being drawn (top-2 singular vectors),
+# so arrows still start at the origin and lengths and angles roughly survive.
+def plane(*Xs):
+    return torch.linalg.svd(torch.cat(Xs), full_matrices=False).Vh[:2].T      # (d, 2)
+def flat(X, B, unit=False):
+    Y = X @ B
+    return F.normalize(Y, dim=-1) if unit else Y
+SHORT = (emb_img.norm(dim=1).mean() / emb_txt.norm(dim=1).mean()).item()   # length gap after translating
+RAWGAP = (real_img.norm(dim=1).mean() / real_txt.norm(dim=1).mean()).item()  # length gap straight out of the models
+IMG_LEN, TXT_LEN = real_img.norm(dim=1).mean().item(), real_txt.norm(dim=1).mean().item()
+B_img, B_txt = plane(real_img), plane(real_txt)
+toy_img_raw, toy_txt_raw = flat(real_img, B_img), flat(real_txt, B_txt)         # each model's own space
+B_shared = plane(F.normalize(emb_img, dim=-1), F.normalize(emb_txt, dim=-1))
+toy_img_tr, toy_txt_tr = flat(emb_img, B_shared), flat(emb_txt, B_shared)      # aligned spaces, before ÷ length
+toy_img_n, toy_txt_n = flat(emb_img, B_shared, True), flat(emb_txt, B_shared, True)  # directions on the circle
+rnd_i, rnd_t = F.normalize(real_img @ W_i_init, dim=-1), F.normalize(real_txt @ W_t_init, dim=-1)
+B_rnd = plane(rnd_i, rnd_t)
+toy_img_rnd_n, toy_txt_rnd_n = flat(rnd_i, B_rnd, True), flat(rnd_t, B_rnd, True)
+
+# ---------- the pipeline strip: where we are ----------
+STAGES = [("encoders", None), ("projection", f"N×{D_IMG}, N×{D_TXT}"), ("L2 norm", "N×256"), ("similarity", "N×256"),
+          ("softmax", "N×N"), ("× eᵗ", "N×N"), ("cross-\nentropy", "N×N"), ("loss", "1")]
+
+def strip(ax, here):
+    """Where we are: the previous step, this step and the next one, with the data's shape between them."""
+    ax.set_xlim(0, 10); ax.set_ylim(-0.9, 0.45); ax.axis("off")
+    for slot, i in enumerate([here - 1, here, here + 1]):
+        if not 0 <= i < len(STAGES): continue
+        x, on = 0.3 + slot * 3.4, i == here
+        ax.add_patch(plt.Rectangle((x, -0.35), 2.6, 0.7, fc=MAIN if on else "white", ec=MAIN if on else "lightgray", lw=1.5))
+        ax.text(x + 1.3, 0, STAGES[i][0].replace("\n", " "), ha="center", va="center", fontsize=11,
+                color="white" if on else "gray", weight="bold" if on else "normal")
+        if slot and i:
+            ax.annotate("", (x, 0), (x - 0.8, 0), arrowprops=dict(arrowstyle="-|>", color="gray"))
+            ax.text(x - 0.4, -0.7, STAGES[i][1], ha="center", va="center", fontsize=10, color="dimgray")
+
+# ---------- panels ----------
+def circle_panel(ax, img, txt, title, circle=False, lim=None, show=(True, True)):
+    """Photos (circles, solid) and captions (triangles, dashed) as arrows from the origin."""
+    if lim is None:   # fit whatever is shown
+        shown = [v for v, on in [(img, show[0]), (txt, show[1])] if on]
+        lim = 1.15 * max(max(v.norm(dim=1).max().item() for v in shown), 1.0 if circle else 0)
+    ax.set_title(title, fontsize=12); ax.set_aspect("equal")
+    ax.set_xlim(-lim, lim); ax.set_ylim(-lim, lim); ax.set_xticks([]); ax.set_yticks([])
+    ax.axhline(0, c="#eeeeee", lw=0.8, zorder=0); ax.axvline(0, c="#eeeeee", lw=0.8, zorder=0)
+    if circle: ax.add_patch(plt.Circle((0, 0), 1, fill=False, ls=":", color="gray"))
+    for vecs, cap, on in [(img, False, show[0]), (txt, True, show[1])]:
+        if not on: continue
+        for i, (x, y) in enumerate(vecs.tolist()):
+            ax.annotate("", (x, y), (0, 0), arrowprops=dict(arrowstyle="-|>", color=COLORS[i], lw=1.6,
+                        ls="--" if cap else "-", shrinkA=0, shrinkB=0))
+            ax.scatter([x], [y], color=COLORS[i], marker="^" if cap else "o", s=45, zorder=3)
+
+def circle_scores(ax, title, values, fmt="{:.2f}", photo=0, weights=None, pairs=False):
+    """The same circle, now with a number written next to each caption.
+    pairs=False: one photo (default: dog) against every caption.
+    pairs=True:  every photo with its own caption, one number per pair.
+    weights (0-1) fade the arrows, e.g. by probability.
+    Each caption is drawn at its exact angle from the photo, arccos(real cosine); only which side
+    it sits on comes from the 2-D squash."""
+    img2, txt2 = exact_layout(photo, pairs)
+    circle_panel(ax, img2 if pairs else img2[photo:photo + 1] * 0, txt2, title, circle=True, lim=1.7,
+                 show=(pairs, False))
+    if not pairs:   # just the chosen photo
+        x, y = img2[photo].tolist()
+        ax.annotate("", (x, y), (0, 0), arrowprops=dict(arrowstyle="-|>", color=COLORS[photo], lw=2.4, shrinkA=0, shrinkB=0))
+        ax.scatter([x], [y], color=COLORS[photo], marker="o", s=60, zorder=4)
+    w = torch.ones(5) if weights is None else weights.clamp(0.06, 1)
+    for i, (x, y) in enumerate(txt2.tolist()):
+        ax.annotate("", (x, y), (0, 0), arrowprops=dict(arrowstyle="-|>", color=COLORS[i], lw=0.6 + 2.4 * w[i].item(),
+                    ls="--", alpha=w[i].item(), shrinkA=0, shrinkB=0))
+        ax.scatter([x], [y], color=COLORS[i], marker="^", s=45, zorder=3, alpha=w[i].item())
+        near = sum(abs(math.remainder(math.atan2(y, x) - math.atan2(y2, x2), 2 * math.pi)) < 0.25
+                   for x2, y2 in txt2[:i].tolist())        # stagger labels of captions that point the same way
+        r = 1.27 + 0.2 * near
+        ax.text(r * x, r * y, fmt.format(values[i].item()), ha="center", va="center", fontsize=11,
+                color=COLORS[i], weight="bold" if (weights is not None and w[i] > 0.5) else "normal")
+
+def exact_layout(photo=0, pairs=False):
+    """2-D directions where the drawn angles are the real ones.
+    pairs=False: every caption at arccos(cos) from the chosen photo.
+    pairs=True:  each caption at arccos(cos) from its own photo."""
+    ang = lambda v: torch.atan2(v[1], v[0])
+    side = lambda a, b: 1.0 if (a[0] * b[1] - a[1] * b[0]) >= 0 else -1.0   # which side b is of a
+    img_a = torch.stack([ang(v) for v in toy_img_n])
+    txt_a, flip = torch.empty(5), 1.0
+    for j in range(5):
+        i = j if pairs else photo
+        sgn = side(toy_img_n[i], toy_txt_n[j])
+        if not pairs and j != photo:   # alternate sides so the unrelated captions don't pile up
+            sgn, flip = flip, -flip
+        txt_a[j] = img_a[i] + sgn * torch.arccos(S5[i, j].clamp(-1, 1))
+    unit2 = lambda a: torch.stack([torch.cos(a), torch.sin(a)], 1)
+    return unit2(img_a), unit2(txt_a)
+
+def two_spaces(ax, title_img="image model's space", title_txt="text model's space"):
+    """The two separate starting spaces side by side, inside one panel."""
+    ax.axis("off")
+    circle_panel(ax.inset_axes([0, 0, 0.48, 0.9]), toy_img_raw, toy_txt_raw, title_img, show=(True, False))
+    circle_panel(ax.inset_axes([0.52, 0, 0.48, 0.9]), toy_img_raw, toy_txt_raw, title_txt, show=(False, True))
+
+def grid_panel(ax, M, title, cmap=SCORES, vmin=-1, vmax=1, fmt="{:.2f}"):
+    ax.imshow(M, cmap=cmap, vmin=vmin, vmax=vmax)
+    for i in range(M.shape[0]):
+        for j in range(M.shape[1]):
+            if torch.isnan(M[i, j]): continue
+            ax.text(j, i, fmt.format(M[i, j].item()), ha="center", va="center", fontsize=9,
+                    color="white" if abs(M[i, j]) > 0.6 * max(abs(vmin), vmax) else "black")
+        ax.add_patch(plt.Rectangle((i - .5, i - .5), 1, 1, fill=False, lw=1.5, ec=REF))
+    ax.set_xticks(range(5), NAMES, fontsize=9); ax.set_yticks(range(5), NAMES, fontsize=9)
+    ax.set_xlabel("caption", fontsize=10); ax.set_ylabel("photo", fontsize=10); ax.set_title(title, fontsize=12)
+
+def bars_panel(ax, vals, title, ylim=(0, 1.15), highlight=0):
+    """highlight: index of the right answer to colour, or None to colour every bar by its idea."""
+    ax.bar(NAMES, vals, color=[COLORS[i] if highlight in (None, i) else BOTH for i in range(5)], ec=REF, lw=0.6)
+    ax.set_ylim(*ylim); ax.axhline(0, c=REF, lw=0.8); ax.set_title(title, fontsize=10)
+    ax.tick_params(labelsize=8)
+    for i, v in enumerate(vals.tolist()):
+        ax.text(i, v + (0.03 if v >= 0 else -0.03) * (ylim[1] - ylim[0]), f"{v:.2f}", ha="center",
+                va="bottom" if v >= 0 else "top", fontsize=7)
+
+def text_panel(ax, title):
+    ax.axis("off"); ax.set_title(title, fontsize=10)
+    for i, n in enumerate(NAMES):
+        ax.text(0.05, 0.85 - i * 0.18, f"photo of a {n}", color=COLORS[i], fontsize=10, transform=ax.transAxes)
+        ax.text(0.55, 0.85 - i * 0.18, f"\"a {n}\"", color=COLORS[i], fontsize=10, transform=ax.transAxes)
+
+def step(here, before, after, op, shapes, arrow=True):
+    """One figure per step, stacked so it reads on a phone: where we are, before, the operation, after."""
+    fig = plt.figure(figsize=(5.2, 11))
+    gs = fig.add_gridspec(4, 1, height_ratios=[0.8, 4, 1.1, 4], hspace=0.12)
+    strip(fig.add_subplot(gs[0]), here)
+    before(fig.add_subplot(gs[1]))
+    mid = fig.add_subplot(gs[2]); mid.axis("off"); mid.set_xlim(0, 1); mid.set_ylim(0, 1)
+    if arrow:
+        mid.annotate("", (0.5, 0.05), (0.5, 0.95), arrowprops=dict(arrowstyle="-|>", color=MAIN, lw=2.5))
+    mid.text(0.45 if arrow else 0.5, 0.5, op, ha="right" if arrow else "center", va="center",
+             fontsize=13 if arrow else 30, weight="bold", color=MAIN)
+    mid.text(0.55, 0.5, shapes, ha="left", va="center", fontsize=10, color="dimgray")
+    after(fig.add_subplot(gs[3]))
+    legend(fig)
+    plt.subplots_adjust(left=0.06, right=0.96, top=0.99, bottom=0.095); plt.show()
+
+def legend_handles():
+    return ([Line2D([], [], color="gray", marker="o", ls="-", label="photo"),
+             Line2D([], [], color="gray", marker="^", ls="--", label="caption")]
+            + [Line2D([], [], color=c, marker="s", ls="", label=n) for c, n in zip(COLORS, NAMES)])
+
+def legend(fig):
+    fig.legend(handles=legend_handles(), loc="lower center", ncol=4, frameon=False, fontsize=10)
+
+def legend_under(ax):
+    """The same legend, tucked right under the drawn axes (no gap when the axes are squarer than the figure)."""
+    ax.legend(handles=legend_handles(), loc="upper center", bbox_to_anchor=(0.5, -0.02), ncol=4, frameon=False, fontsize=10)
+
+def down(ax, x, label, side="right"):
+    """A red arrow pointing down at x (0-1), labelled beside it."""
+    ax.annotate("", (x, 0.08), (x, 0.92), xycoords="axes fraction",
+                arrowprops=dict(arrowstyle="-|>", color=MAIN, lw=2.5))
+    ax.text(x + (0.04 if side == "right" else -0.04), 0.5, label, transform=ax.transAxes, ha="left" if side == "right" else "right",
+            va="center", fontsize=12, weight="bold", color=MAIN)
+
+# ---------- animations: every step morphs from its before to its after ----------
+from matplotlib.animation import FuncAnimation, PillowWriter
+
+def ease(a):
+    return 0.5 - 0.5 * math.cos(math.pi * a)
+
+def lerp(x, y, a):
+    return x + (y - x) * a
+
+def strip_fig(here, save=True):
+    """The pipeline strip as its own image: the step before, this step and the step after."""
+    fig = plt.figure(figsize=(5.2, 0.8)); strip(fig.add_axes([0.02, 0, 0.96, 1]), here)
+    if save:
+        fig.savefig(f"figs/strip{here}.png", dpi=100); plt.close(fig)
+    else:
+        plt.show()
+
+def save_gif(fig, frame, seq, path, fps, dpi=100, pad=6):
+    """Draw every frame, crop all of them to the same tight box around what's drawn, save as a GIF."""
+    import numpy as np
+    from PIL import Image
+    fig.set_dpi(dpi); cache, frames = {}, []
+    for a in seq:
+        if a not in cache:
+            frame(a); fig.canvas.draw()
+            cache[a] = np.asarray(fig.canvas.buffer_rgba())[..., :3].copy()
+        frames.append(cache[a])
+    ink = np.zeros(frames[0].shape[:2], bool)
+    for f in cache.values(): ink |= (f < 245).any(-1)
+    ys, xs = np.where(ink)
+    y0, y1 = max(ys.min() - pad, 0), min(ys.max() + pad + 1, ink.shape[0])
+    x0, x1 = max(xs.min() - pad, 0), min(xs.max() + pad + 1, ink.shape[1])
+    imgs = [Image.fromarray(f[y0:y1, x0:x1]) for f in frames]
+    imgs[0].save(path, save_all=True, append_images=imgs[1:], duration=int(1000 / fps), loop=0)
+
+def animate(here, draw, name, op, n=36, hold=10, fps=12, legend_on=True, strip_on=False, h=6.4, left=0.04):
+    """Save figs/{name}.gif: one chart drawn by draw(ax, a) for a going 0 (before) -> 1 (after),
+    with a pause at both ends. No headline: the section heading says what the step is."""
+    if strip_on: strip_fig(here)
+    H_ = h - 0.55                                            # the old headline row is gone
+    fig = plt.figure(figsize=(5.2, H_))
+    ax = fig.add_subplot(111)
+    plt.subplots_adjust(left=left, right=0.96, top=1 - 0.55 / H_, bottom=(0.77 if legend_on else 0.45) / H_)   # cropped after
+    seq = [0.0] * hold + [k / (n - 1) for k in range(n)] + [1.0] * (2 * hold)
+    def frame(a):
+        ax.clear(); draw(ax, a)
+        if legend_on: legend_under(ax)
+    save_gif(fig, frame, seq, f"figs/{name}.gif", fps)
+    plt.close(fig)
+
+def arrows(ax, V, cap, origin=(0, 0), alpha=1.0, lw=1.6):
+    ox, oy = origin
+    for i, (x, y) in enumerate(V.tolist()):
+        ax.annotate("", (ox + x, oy + y), (ox, oy), arrowprops=dict(arrowstyle="-|>", color=COLORS[i], lw=lw,
+                    ls="--" if cap else "-", alpha=alpha, shrinkA=0, shrinkB=0))
+        ax.scatter([ox + x], [oy + y], color=COLORS[i], marker="^" if cap else "o", s=40, zorder=3, alpha=alpha)
+
+def blank(ax, lim, title, xlim=None):
+    ax.set_title(title, fontsize=12); ax.set_aspect("equal")
+    ax.set_xlim(*(xlim or (-lim, lim))); ax.set_ylim(-lim, lim); ax.set_xticks([]); ax.set_yticks([])
+
+def anim_projection(ax, a):
+    """Two separate spaces slide onto one set of axes while each side is multiplied by its own W."""
+    e = ease(a)
+    # one true scale for the whole animation, the same for photos and captions: the caption
+    # arrows are already tiny before W (the text model outputs length 1, the image model ~46),
+    # and W changes both sides' lengths by roughly the same factor
+    k = 1 / toy_img_raw.norm(dim=1).max()
+    c = 1.15 * (1 - e)
+    blank(ax, 1.25, f"two separate spaces\n(captions already ~{RAWGAP:.0f}× shorter)" if a < 0.5 else
+          f"two aligned spaces, laid on top of each other\n(captions still ~{SHORT:.0f}× shorter)", xlim=(-2.4, 2.4))
+    for o in (-c, c):
+        ax.add_patch(plt.Circle((o, 0), 1.0, fill=False, ls=":", color="lightgray"))
+    arrows(ax, lerp(toy_img_raw, toy_img_tr, e) * k, False, (-c, 0))
+    arrows(ax, lerp(toy_txt_raw, toy_txt_tr, e) * k, True, (c, 0))
+    if a < 0.5:
+        ax.text(-1.15, -1.2, "× $W_i$", ha="center", fontsize=12, color=MAIN)
+        ax.text(1.15, -1.2, "× $W_t$", ha="center", fontsize=12, color=MAIN)
+
+def anim_normalise(ax, a):
+    """Every vector's length slides (on a log scale) to exactly 1; directions don't move."""
+    e = ease(a)
+    def towards_one(V):
+        L = V.norm(dim=1, keepdim=True)
+        return V / L * torch.exp(lerp(torch.log(L), torch.zeros_like(L), e))
+    i_, t_ = towards_one(toy_img_tr), towards_one(toy_txt_tr)
+    lim = 1.15 * max(i_.norm(dim=1).max().item(), t_.norm(dim=1).max().item(), 1.0)
+    blank(ax, lim, f"photos ~{SHORT:.0f}× longer than captions" if a < 0.5 else "all on the circle")
+    ax.add_patch(plt.Circle((0, 0), 1, fill=False, ls=":", color="gray"))
+    arrows(ax, i_, False); arrows(ax, t_, True)
+
+def anim_grid(ax, a):
+    """Cell by cell: highlight one photo and one caption on the circle, write their cosine
+    into the grid, grey out everything else. The highlighted caption sits at its exact angle
+    from the photo (arccos of the real cosine); the grey ones are the 2-D squash."""
+    ax.axis("off")
+    done = a >= 1
+    k = min(int(a * 25), 24)
+    i, j = divmod(k, 5)
+    c = ax
+    c.set_aspect("equal"); c.set_xlim(-1.45, 1.45); c.set_ylim(-1.3, 1.3); c.set_xticks([]); c.set_yticks([])
+    c.add_patch(plt.Circle((0, 0), 1, fill=False, ls=":", color="gray"))
+    def arrow(v, col, cap, lw, alpha=1.0):
+        x, y = v.tolist()
+        c.annotate("", (x, y), (0, 0), arrowprops=dict(arrowstyle="-|>", color=col, lw=lw, ls="--" if cap else "-",
+                   alpha=alpha, shrinkA=0, shrinkB=0))
+        c.scatter([x], [y], color=col, marker="^" if cap else "o", s=40, zorder=3, alpha=alpha)
+    for m in range(5):
+        on_i, on_j = done or m == i, done or m == j
+        if not on_i: arrow(toy_img_n[m], BOTH, False, 1.2)
+        if not on_j: arrow(toy_txt_n[m], BOTH, True, 1.2)
+    if done:
+        for m in range(5):
+            arrow(toy_img_n[m], COLORS[m], False, 1.6); arrow(toy_txt_n[m], COLORS[m], True, 1.6)
+        c.set_title("every photo vs every caption", fontsize=12)
+    else:
+        p_ = toy_img_n[i]; th = math.atan2(p_[1], p_[0])
+        q = toy_txt_n[j]; side = 1.0 if (p_[0] * q[1] - p_[1] * q[0]) >= 0 else -1.0
+        tj = th + side * math.acos(max(-1.0, min(1.0, S5[i, j].item())))
+        cap = torch.tensor([math.cos(tj), math.sin(tj)])
+        arrow(p_, COLORS[i], False, 2.6); arrow(cap, COLORS[j], True, 2.6)
+        c.text(1.27 * cap[0], 1.27 * cap[1], f"{S5[i, j]:.2f}", ha="center", va="center", fontsize=12,
+               color=COLORS[j], weight="bold")
+        c.set_title(f"{NAMES[i]} photo vs {NAMES[j]} caption", fontsize=12)
+
+import textwrap
+def square(img):
+    h, w = img.shape[:2]; s = min(h, w)
+    return img[(h - s) // 2:(h + s) // 2, (w - s) // 2:(w + s) // 2]
+THUMBS = [square(plt.imread(f"figs/photos/{p}")) for p in PICK]
+
+def anim_cells(ax, a):
+    """The grid filling in on the same clock as anim_grid, drawn the way the CLIP paper and
+    OpenAI's demo draw it: the photos themselves down the side, the captions across the top."""
+    ax.axis("off")
+    done = a >= 1
+    k = min(int(a * 25), 24)
+    i, j = divmod(k, 5)
+    M = S5.clone()
+    if not done:
+        M.view(-1)[k + 1:] = float("nan")
+    g = ax.inset_axes([0.2, 0.0, 0.8, 0.74])
+    g.imshow(M, cmap=SCORES, vmin=-1, vmax=1, aspect="auto")
+    for r in range(5):
+        for c in range(5):
+            if torch.isnan(M[r, c]): continue
+            g.text(c, r, f"{M[r, c]:.2f}", ha="center", va="center", fontsize=11,
+                   color="white" if abs(M[r, c]) > 0.6 else "black", weight="bold" if r == c else "normal")
+        g.add_patch(plt.Rectangle((r - .5, r - .5), 1, 1, fill=False, lw=1.5, ec=REF))
+    g.set_xticks([]); g.set_yticks([])
+    if not done:
+        g.add_patch(plt.Rectangle((j - .5, i - .5), 1, 1, fill=False, lw=3, ec=MAIN))
+    for r in range(5):                                   # the photos down the side
+        t = ax.inset_axes([0.005, 0.74 - (r + 1) * 0.148 + 0.006, 0.185, 0.136])
+        on = done or r == i
+        t.imshow(THUMBS[r], alpha=1.0 if on else 0.3); t.set_xticks([]); t.set_yticks([])
+        for sp in t.spines.values(): sp.set_edgecolor(COLORS[r] if on else BOTH); sp.set_linewidth(3 if on and not done else 2)
+    for c in range(5):                                   # the captions across the top
+        on = done or c == j
+        ax.text(0.2 + (c + 0.5) * 0.16, 0.755, textwrap.fill(CAPS[c], 14), ha="center", va="bottom",
+                fontsize=7.5, color=COLORS[c] if on else "silver", linespacing=1.1, transform=ax.transAxes,
+                weight="bold" if on and not done else "normal")
+
+def bars(ax, v, title, note, ylim=(-1.1, 3.0), labels=None, ref=None):
+    """One row of the grid as bars, a value written on each."""
+    ax.bar(range(5), v, color=COLORS[:5], ec=REF, lw=0.6)
+    for i, y in enumerate(v.tolist()):
+        ax.text(i, y + (0.03 * (ylim[1] - ylim[0]) if y >= 0 else -0.03 * (ylim[1] - ylim[0])), f"{y:.2f}",
+                ha="center", va="bottom" if y >= 0 else "top", fontsize=11)
+    ax.axhline(0, c=REF, lw=0.8)
+    if ref is not None:
+        ax.axhline(ref[0], c=MAIN, ls="--", lw=1.2)
+        ax.text(4.45, ref[0], ref[1], ha="right", va="bottom", fontsize=10, color=MAIN)
+    ax.set_xticks(range(5), labels or NAMES, fontsize=11)
+    ax.set_ylim(*ylim); ax.set_yticks([])
+    for sp in ("top", "right", "left", "bottom"): ax.spines[sp].set_visible(False)
+    ax.set_title(title, fontsize=12, pad=2)
+    ax.text(0.5, 0.97, note, ha="center", transform=ax.transAxes, fontsize=10, color="dimgray")
+
+def anim_softmax(ax, a):
+    """The dog photo's row: the cosines, then e^x makes every bar positive, then dividing by the
+    row's total makes them add up to 1."""
+    x = S5[0]; ex = x.exp(); p = ex / ex.sum()
+    e1, e2 = ease(min(a * 2, 1)), ease(max(a * 2 - 1, 0))
+    title = ("cosines (some negative)" if a == 0 else
+             f"$e^x$: all positive, total {ex.sum():.2f}" if a <= 0.5 else
+             f"÷ total {ex.sum():.2f}: probabilities, add up to 1")
+    bars(ax, lerp(lerp(x, ex, e1), p, e2), title, "dog photo vs every caption (captions below)")
+
+def anim_temperature(ax, a):
+    """The same row's probabilities as the multiplier e^t goes from 1 up to the learned value."""
+    k = math.exp(math.log(SCALE) * ease(a)); p = (S5[0] * k).softmax(0)
+    bars(ax, p, f"cosines × {k:.1f}, then softmax", "dog photo vs every caption (captions below)",
+         ylim=(-0.05, 1.1), ref=(1 / 5, "guessing"))
+
+def translate_figure():
+    """Step 1 in three rows: the two spaces, each translated by its own W, then both on one set of axes."""
+    fig = plt.figure(figsize=(5.2, 15))
+    gs = fig.add_gridspec(6, 2, height_ratios=[0.8, 3.2, 1.0, 3.2, 1.0, 4.6], hspace=0.12, wspace=0.08)
+    strip(fig.add_subplot(gs[0, :]), 1)
+    for col, (img, title, show) in enumerate([(toy_img_raw, "image space", (True, False)),
+                                              (toy_txt_raw, "text space", (False, True))]):
+        circle_panel(fig.add_subplot(gs[1, col]), toy_img_raw, toy_txt_raw, title, show=show)
+        a = fig.add_subplot(gs[2, col]); a.axis("off")
+        down(a, 0.5, "× $W_i$" if col == 0 else "× $W_t$", side="left" if col == 0 else "right")
+        circle_panel(fig.add_subplot(gs[3, col]), toy_img_tr, toy_txt_tr,
+                     "photos × $W_i$" if col == 0 else "captions × $W_t$", show=show)
+    a = fig.add_subplot(gs[4, :]); a.axis("off")
+    down(a, 0.5, "same axes: overlay\n(nothing is added)")
+    a.text(0.46, 0.5, "N×256 each", transform=a.transAxes, ha="right", va="center", fontsize=10, color="dimgray")
+    circle_panel(fig.add_subplot(gs[5, :]), toy_img_tr, toy_txt_tr, f"two aligned spaces ($W_i$, $W_t$ trained)\ncaptions are ~{SHORT:.0f}× shorter, so they're tiny")
+    legend(fig)
+    plt.subplots_adjust(left=0.06, right=0.96, top=0.99, bottom=0.07); plt.show()
+```
+
+## The frozen encoders
+
+For the image model I'm using DINOv2-giant, and for the text model
+Qwen3-Embedding-8B, on the COCO photos and their captions. For each photo I
+take two things from DINOv2 and join them together: its summary token (the
+CLS token) and the average over all its patches, so 1,536 + 1,536 = 3,072
+numbers. When I compared them, the two together did better than either one
+on its own. I actually first
+did all of this with small models (DINOv2-small and MiniLM) on Flickr8k,
+which is about 6,000 training photos. Then I ran it overnight on COCO, about
+113,000 training photos, with bigger models (DINOv2-large and BGE-large), and
+then with the biggest ones I could run on my Macs, which is the version
+here.
+
+These are the five test photos I'm going to follow, each with one of its captions.
+COCO comes already split up: 113,287 photos for training, 5,000 for checking
+during training (validation) and 5,000 for testing. Training only ever sees
+the training photos and their captions, so every picture and score from here
+on uses test photos and test captions the model has never seen. I picked
+these five so there's one for each word, from photos the trained model gets
+right.
+
+```{python}
+#| code-summary: "Code for the picture"
+import textwrap
+from matplotlib.patches import FancyBboxPatch
+def dataset_cards():
+    """The five photos as dataset cards: photo, its label, and the caption it's paired with."""
+    fig = plt.figure(figsize=(5.2, 8.4))
+    W, H, gx, gy = 0.47, 0.305, 0.02, 0.02
+    for k in range(6):
+        r, c = divmod(k, 2)
+        x0, y0 = gx + c * (W + gx), 1 - (r + 1) * (H + gy) + gy / 2
+        card = fig.add_axes([x0, y0, W, H]); card.set_xlim(0, 1); card.set_ylim(0, 1); card.axis("off")
+        card.add_patch(FancyBboxPatch((0.01, 0.01), 0.98, 0.98, boxstyle="round,pad=0,rounding_size=0.04",
+                                      fc="#f7f7f7", ec=COLORS[k] if k < 5 else "#bbbbbb", lw=1.6))
+        if k == 5:   # what the whole dataset is
+            card.text(0.5, 0.80, "COCO", ha="center", fontsize=16, weight="bold", color="#333333")
+            for i, (n, label) in enumerate([("123,287", "photos"), ("5", "captions each"),
+                                            ("113,287", "for training"), ("5,000", "for testing")]):
+                card.text(0.5, 0.60 - i * 0.15, n, ha="right", fontsize=11, weight="bold", color="#333333")
+                card.text(0.54, 0.60 - i * 0.15, label, ha="left", fontsize=9.5, color="dimgray")
+            continue
+        img = plt.imread(f"figs/photos/{PICK[k]}")
+        box = [x0 + 0.03 * W, y0 + 0.40 * H, 0.94 * W, 0.56 * H]
+        ratio = (box[2] * 5.2) / (box[3] * 8.4)                         # centre crop to the frame's shape
+        h, w = img.shape[:2]
+        ch, cw = (h, int(h * ratio)) if w / h > ratio else (int(w / ratio), w)
+        top, left = (h - ch) // 2, (w - cw) // 2
+        ph = fig.add_axes(box)
+        ph.imshow(img[top:top + ch, left:left + cw], aspect="auto"); ph.axis("off")
+        ph.text(0.04, 0.93, f" {NAMES[k]} ", transform=ph.transAxes, va="top", fontsize=10, weight="bold",
+                color="white", bbox=dict(boxstyle="round,pad=0.25", fc=COLORS[k], ec="none"))
+        card.text(0.06, 0.36, textwrap.fill(f"\u201c{CAPS[k]}\u201d", 25), va="top", fontsize=9.5,
+                  color="#333333", style="italic", linespacing=1.25)
+    plt.show()
+dataset_cards()
+```
+
+A batch is $N$ photos and their $N$ captions, and photo $i$ goes with
+caption $i$. Both models are frozen. The image model turns each photo into
+`{python} f"{D_IMG:,}"` numbers, and the text model turns each caption into `{python} f"{D_TXT:,}"`. I'll
+use $N = 8$ for now.
+
+```{python}
+#| output: false
+N, d_enc, d = 8, D_IMG, 256   # batch size, image model output width, embedding width
+
+batch = torch.randperm(len(E["names"]))[:N]   # 8 random COCO photos
+img_feats = E["img"][batch]       # what the image model said about each photo
+txt_feats = E["txt"][batch, 0]    # what the text model said about its first caption
+
+print("image vectors:", tuple(img_feats.shape), " lengths:", img_feats.norm(dim=1))
+print("text vectors: ", tuple(txt_feats.shape), " lengths:", txt_feats.norm(dim=1))
+```
+
+There are already two problems. The numbers mean different things on
+each side, and the lengths are really different (about `{python} f"{IMG_LEN:.0f}"` for the photos and
+exactly 1 for the captions, because the text model normalises its own output).
+
+## 1. Linear projection
+
+```{python}
+#| code-summary: "Code for the animation"
+#| output: false
+animate(1, anim_projection, "step1-projection", "photos × $W_i$, captions × $W_t$")
+```
+
+![](figs/step1-projection.gif){fig-align="center"}
+
+It looks like the projection is just getting the outputs of the image
+encoder and the text encoder to be the same size. And it does do that here,
+`{python} f"{D_IMG:,}"` and `{python} f"{D_TXT:,}"` both go down to 256. But when I first did this with two
+models that already gave the same number of outputs, it still needed the
+projection, so that can't be all it's doing.
+
+::: {.callout-tip collapse="true" title="Is it just about size?"}
+
+I tested it. I made a "text model" that knows exactly what the image
+model knows, just with its coordinates rotated.
+
+```{python}
+torch.manual_seed(0)
+same_img = torch.randn(N, d_enc)                           # what the image model says
+rotation = torch.linalg.qr(torch.randn(d_enc, d_enc))[0]   # a random rotation
+same_txt = same_img @ rotation                             # same knowledge, different coordinates
+
+cos = lambda a, b: F.normalize(a, dim=-1) @ F.normalize(b, dim=-1).T
+direct = cos(same_img, same_txt).diagonal()
+undone = cos(same_img, same_txt @ rotation.T).diagonal()
+
+x = torch.arange(N)
+fig, ax = plt.subplots(figsize=(7, 2.8))
+ax.bar(x - 0.2, direct, 0.4, color=OTHER, label="compared directly")
+ax.bar(x + 0.2, undone, 0.4, color=MAIN, label="after a matrix undoes the rotation")
+ax.axhline(0, c=REF, lw=0.8); ax.set_ylim(-0.3, 1.15)
+ax.set_xticks(x, [f"pair {i + 1}" for i in x], fontsize=8); ax.set_ylabel("score of the matching pair")
+ax.legend(fontsize=8, loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=2, frameon=False); plt.tight_layout(); plt.show()
+```
+
+Same size, same knowledge, and the matching pairs still score about 0. If
+I undo the rotation with one matrix they score 1.00.
+
+:::
+
+So I think it's not really about the size, it's more like translating
+between the two. Each side gets its own matrix that maps it into a new space,
+and the two new spaces are aligned:
+
+$$
+\begin{aligned}
+I_f &\rightarrow I_f W_i \\
+T_f &\rightarrow T_f W_t
+\end{aligned}
+\qquad W_i \in \mathbb{R}^{3072 \times 256}, \; W_t \in \mathbb{R}^{4096 \times 256}
+$$
+
+::: {.callout-tip collapse="true" title="Do the two spaces get merged?"}
+
+Not really, I think. Nothing gets added together, and photos and captions
+stay separate vectors. They're just two different spaces that have the same
+meaning within them, and we're just overlaying them on top of one another.
+
+But it's not enough for the two spaces to just organise things the same
+way. The rotation test showed that, same knowledge, organised the same way,
+and the matching pairs still scored about 0. What $W_i$ and $W_t$
+actually do is make each axis mean the same thing on both sides, so we can
+lay one on top of the other and measure the angles across them. So I'll call
+them two aligned spaces.
+
+:::
+
+The picture shows $W_i$ and $W_t$ after training, but they start off random,
+and random weights don't align anything, the dog photo lands nowhere near
+"a dog". Training is what updates them, through the loss with the
+similarity matrix, and that's what the rest of this post builds. (The
+pictures from here on use the trained $W$ so there's something to see.)
+
+And they're just matrices, so they can rotate and stretch but they can't
+bend anything. The question for this whole thing is kind of
+whether that's enough.
+
+```{python}
+#| output: false
+W_i = nn.Linear(D_IMG, d, bias=False)
+W_t = nn.Linear(D_TXT, d, bias=False)
+
+img_emb = W_i(img_feats)    # (N, 256)
+txt_emb = W_t(txt_feats)    # (N, 256)
+print("image vectors:", tuple(img_emb.shape), "  text vectors:", tuple(txt_emb.shape))
+print("numbers to learn:", W_i.weight.numel() + W_t.weight.numel())
+```
+
+This is called a **linear projection**, and each side ends up in its own
+**embedding space**, aligned with the other one. The paper calls the result a
+**multi-modal embedding space**, but I think of it as two aligned spaces.
+
+## 2. L2 normalisation
+
+```{python}
+#| code-summary: "Code for the animation"
+#| output: false
+animate(2, anim_normalise, "step2-normalise", "÷ own length")
+```
+
+![](figs/step2-normalise.gif){fig-align="center"}
+
+This gets all the vectors to have the same magnitude, but that doesn't
+really say why we want that.
+
+The length of a vector is its **L2 norm**. It's just Pythagoras, with
+$n$ numbers instead of two:
+
+$$
+\lVert x \rVert = \lVert x \rVert_2 = \sqrt{\sum_{i=1}^{n} x_i^2}, \qquad x \in \mathbb{R}^n
+$$
+
+That's what the $\lVert \cdot \rVert$ means in every formula below.
+
+We're doing cosine similarity, and the score I want is the dot product.
+But a dot product kind of mixes up two things:
+
+$$
+a \cdot b = \lVert a \rVert \, \lVert b \rVert \cos\theta
+$$
+
+We want to throw away the vector's length, because all we care about is
+how similar they are, and that's the angle. If we didn't normalise them,
+we could get any value just by making one of the vectors bigger or smaller.
+
+So we divide every vector by its length, and then the dot product is just
+$\cos\theta$: 1 if they point the same way, 0 if they're perpendicular,
+and −1 if they point in opposite directions.
+
+But why does the dot product measure the angle at all? Say the photo
+vector points straight along the x axis, $a = (1, 0)$, and the caption
+vector is at an angle $\theta$ to it, so $b = (\cos\theta, \sin\theta)$. The
+dot product multiplies the matching numbers and adds them up:
+
+$$
+a \cdot b = 1 \times \cos\theta + 0 \times \sin\theta = \cos\theta
+$$
+
+So the dot product is how far the caption reaches along the photo's
+direction, kind of like its shadow on the photo's arrow. When the angle is
+closed, the shadow is nearly the whole arrow and the score is close to 1.
+As the angle opens up to 90° the shadow shrinks to nothing, and past 90° it
+points backwards and goes negative.
+
+```{python}
+#| output: false
+def anim_cosine(ax, a):
+    """A caption swings away from a photo: the dot product of two length-1 vectors is how far
+    one reaches along the other (its shadow), which is cos θ."""
+    from matplotlib.patches import Arc
+    th = math.pi * ease(a)
+    c, s = math.cos(th), math.sin(th)
+    blank(ax, 1.35, f"θ = {math.degrees(th):.0f}°     a · b = cos θ = {c:.2f}")
+    ax.set_ylim(-0.45, 1.3)                                                # only the top half is used
+    ax.add_patch(plt.Circle((0, 0), 1, fill=False, ls=":", color="gray"))
+    ax.axhline(0, c="#eeeeee", lw=0.8, zorder=0)
+    ax.plot([c, c], [0, s], ls=":", c="gray", lw=1)                       # drop straight down onto the photo's line
+    ax.plot([0, c], [0, 0], c=MAIN, lw=5, alpha=0.6, solid_capstyle="butt", zorder=2)   # the shadow
+    ax.annotate("", (1, 0), (0, 0), arrowprops=dict(arrowstyle="-|>", color=COLORS[0], lw=2.4, shrinkA=0, shrinkB=0))
+    ax.annotate("", (c, s), (0, 0), arrowprops=dict(arrowstyle="-|>", color=COLORS[0], lw=2.4, ls="--", shrinkA=0, shrinkB=0))
+    ax.add_patch(Arc((0, 0), 0.5, 0.5, theta1=0, theta2=math.degrees(th), color="dimgray"))
+    ax.text(1.05, -0.12, "a (photo)", fontsize=10, color="dimgray", ha="right")
+    ax.text(1.12 * c, 1.12 * s + 0.04, "b (caption)", fontsize=10, color="dimgray", ha="center")
+    ax.text(c / 2, -0.2, "shadow = cos θ", fontsize=11, color=MAIN, ha="center")
+
+animate(2, anim_cosine, "step2-cosine", "dot product of two length-1 vectors", n=60, legend_on=False)
+```
+
+![](figs/step2-cosine.gif){fig-align="center"}
+
+And it doesn't matter that our vectors have 256 numbers instead of 2. Any
+two vectors only ever sit in one flat plane, so there's always just one
+angle between them, and the dot product works the same way in that plane.
+So the dog photo and its caption, at `{python} f"{S5[0, 0].item():.2f}"`, are about
+`{python} f"{math.degrees(math.acos(S5[0, 0].item())):.0f}"`° apart, and the unrelated pairs, close to 0, are close to 90°.
+
+```{python}
+#| output: false
+img_n = F.normalize(img_emb, dim=-1)
+txt_n = F.normalize(txt_emb, dim=-1)
+
+print("image lengths before:", img_emb.norm(dim=1))
+print("image lengths after: ", img_n.norm(dim=1))
+print("text lengths before: ", txt_emb.norm(dim=1))
+print("text lengths after:  ", txt_n.norm(dim=1))
+```
+
+::: {.callout-tip collapse="true" title="Why are the captions so much shorter?"}
+
+It looks like the caption weights are learning to make them smaller. But
+here's the average length of the 5,000 test photos and captions at each
+stage:
+
+```{python}
+te_ = torch.tensor(E["split"]["test"])
+I_, T_ = E["img"][te_], E["txt"][te_, 0]
+stages = [("from the models", I_, T_),
+          ("× random W", I_ @ W_i_init, T_ @ W_t_init),
+          ("× trained W", I_ @ W_i_real, T_ @ W_t_real)]
+fig, ax = plt.subplots(figsize=(5.2, 3.4))
+x = torch.arange(3)
+for k, (lab, c) in enumerate([("photos", PHOTO), ("captions", CAPTION)]):
+    vals = [(st[1 + k]).norm(dim=1).mean().item() for st in stages]
+    LENS = LENS if k else []; LENS.append(vals)
+    ax.bar(x + (k - 0.5) * 0.38, vals, 0.38, color=c, ec=REF, lw=0.5, label=lab)
+    for xi, v in zip(x, vals):
+        ax.text(xi + (k - 0.5) * 0.38, v * 1.15, f"{v:.2g}", ha="center", fontsize=9)
+ax.set_yscale("log"); ax.set_ylim(0.2, 3 * max(LENS[0])); ax.set_ylabel("average length (log scale)")
+GAPS = [a / b for a, b in zip(LENS[0], LENS[1])]
+ax.set_xticks(x, [st[0] for st in stages]); ax.legend(frameon=False, fontsize=9)
+plt.tight_layout(); plt.show()
+```
+
+The gap is there before anything happens. Qwen hands back captions that are already
+length 1, and DINOv2's photo vectors are about `{python} f"{LENS[0][0]:.0f}"` long. Both $W$s start
+random and about the same size, so both sides shrink by about the same amount and
+the gap comes straight through. Training only changes it a bit (`{python} f"{GAPS[1]:.0f}"`× to `{python} f"{GAPS[2]:.0f}"`×),
+because the very next step divides by the length. The loss never sees how
+long anything is, so it has no reason to change it. And normalising means
+it doesn't matter anyway.
+
+:::
+
+::: {.callout-tip collapse="true" title="What happens if I skip this step?"}
+
+I trained the whole thing (using pieces from later on) twice on toy data,
+once with this step and once without:
+
+```{python}
+def train(normalise, steps=300):
+    torch.manual_seed(0)
+    concepts = torch.randn(2000, 32)
+    D = 384   # a made-up toy, so its own width
+    X = concepts @ torch.randn(32, D) + 20 * torch.randn(2000, D)
+    Y = concepts @ torch.randn(32, D) + 20 * torch.randn(2000, D)
+    Wi, Wt = nn.Linear(D, d, bias=False), nn.Linear(D, d, bias=False)
+    t = nn.Parameter(torch.tensor(math.log(1 / 0.07)))
+    opt = torch.optim.AdamW([*Wi.parameters(), *Wt.parameters(), t], lr=1e-3)
+    biggest = []
+    with torch.enable_grad():
+        for step in range(steps):
+            idx = torch.randint(0, 2000, (64,))
+            a, b = Wi(X[idx]), Wt(Y[idx])
+            if normalise:
+                a, b = F.normalize(a, dim=-1), F.normalize(b, dim=-1)
+            logits = a @ b.T * t.exp()
+            labels = torch.arange(64)
+            loss = (F.cross_entropy(logits, labels) + F.cross_entropy(logits.T, labels)) / 2
+            opt.zero_grad(); loss.backward(); opt.step()
+            biggest.append(logits.abs().max().item())
+    return biggest
+
+fig, ax = plt.subplots(figsize=(7, 2.8))
+ax.plot(train(normalise=True), c=MAIN, label="with ÷ length")
+ax.plot(train(normalise=False), c=OTHER, label="without")
+ax.set_yscale("log"); ax.set_xlabel("training step"); ax.set_ylabel("biggest score in the batch")
+ax.legend(fontsize=8, frameon=False); plt.tight_layout(); plt.show()
+```
+
+Without it the scores go into the hundreds of thousands. The vectors are
+about 190 long, so every score gets multiplied by about 190 × 190 ≈ 36,000.
+So the length kind of ends up deciding how confident the model looks, and
+nothing is controlling it.
+
+:::
+
+$$
+I_e = \frac{I_f W_i}{\lVert I_f W_i \rVert} \qquad T_e = \frac{T_f W_t}{\lVert T_f W_t \rVert}
+$$
+
+This is called **L2 normalisation**, and the dot product after it is the
+**cosine similarity**.
+
+## 3. Similarity matrix
+
+```{python}
+#| code-summary: "Code for the animation"
+#| output: false
+animate(3, anim_cells, "step3-cells", "the cosine goes in the grid", n=50, hold=3, fps=4,
+        legend_on=False, h=6.4)
+```
+
+![](figs/step3-cells.gif){fig-align="center"}
+
+The animation fills the grid one cell at a time, the cosine between one
+photo and one caption in each cell. The dog photo and its caption are about
+`{python} f"{math.degrees(math.acos(S5[0, 0].item())):.0f}"`° apart, and the unrelated pairs are close to 90°.
+
+One matrix multiply scores every photo against every caption at once:
+
+$$
+S = I_e T_e^{\top} \in \mathbb{R}^{N \times N}
+$$
+
+```{python}
+#| output: false
+sim = img_n @ txt_n.T     # (N, N): row = a photo, column = a caption
+print(sim)
+```
+
+The right answers are on the diagonal because both encoders got the pairs
+in the same order. The first photo was a dog and the first caption was about
+a dog, the second photo was a pizza and so was the second caption.
+
+So when we multiply one by the transpose of the other, the top left cell is
+dog against dog, the next one down the diagonal is pizza against pizza, and
+so on.
+
+::: {.callout-tip collapse="true" title="What if the order changes?"}
+
+If we had given one of the encoders the inputs in the reverse order, then it
+would still be a diagonal, but it would be the opposite diagonal. It all
+depends on what order we gave into the encoders:
+
+```{python}
+#| code-summary: "Code for the picture"
+#| fig-cap: "Same photos, same captions. Only the order the captions went in has changed."
+for M, title, names in [(S5, "captions in the same order", NAMES),
+                        (S5.flip(1), "captions in reverse order", NAMES[::-1])]:
+    fig, ax = plt.subplots(figsize=(5.2, 5))
+    grid_panel(ax, M, title); ax.set_xticks(range(5), names, fontsize=9)
+    plt.tight_layout(); plt.show()
+```
+
+And it doesn't even have to be a diagonal. If you swap two of the captions
+round, the right answers just move to different cells, and as long as the labels say
+which column goes with each row, it would still train. I don't know why you
+would ever do that, but in theory it works. The labels are just the column
+of the right caption for each row, so a shuffled batch only needs shuffled
+labels. Keeping both in the same order is what makes it the diagonal, and
+it's a lot easier to keep track of.
+
+:::
+
+The grid itself doesn't actually know which cells are right. We have to
+tell it, and with the batch in matching order that's just "row $i$ goes with
+column $i$". This grid is called the **similarity matrix**.
+
+## 4. Softmax
+
+From here on the vectors don't move. Only the numbers in the grid change.
+The vectors only move in training, when the loss pushes back on $W_i$ and
+$W_t$.
+
+To learn, the model needs bad matches as well as good ones, but the data
+only tells me which caption goes with which photo. The grid gives me the bad
+ones anyway, because every other caption in the batch is a wrong answer for
+photo $i$. So $N$ pairs give $N$ right answers and $N^2 - N$ wrong ones. These
+are called **in-batch negatives**.
+
+That turns each row into a multiple-choice question: which of these $N$
+captions is mine? To answer it I need each row of scores as probabilities,
+between 0 and 1 and adding up to one. So we make every score positive with
+$e^x$, and then divide by the row's total.
+
+::: {.callout-tip collapse="true" title="Why eˣ? Why not just divide by the total?"}
+
+The obvious thing is to just divide each score by the row's total. But that
+breaks straight away on real cosine scores:
+
+```{python}
+a_row = torch.tensor([0.5, -0.3, 0.1, -0.1])
+labels4 = ["right", "wrong 1", "wrong 2", "wrong 3"]
+for vals, title in [(a_row, "scores"),
+                    (a_row / a_row.sum(), "÷ total: broken"),
+                    (a_row.exp() / a_row.exp().sum(), "e^x, then ÷ total: fixed")]:
+    fig, a_ = plt.subplots(figsize=(5.2, 2.8))
+    a_.axhspan(0, 1, color=BOTH, alpha=0.4, lw=0)
+    a_.bar(labels4, vals, color=[MAIN] + [OTHER] * 3)
+    for i, v in enumerate(vals.tolist()):
+        a_.text(i, v + (0.08 if v >= 0 else -0.08), f"{v:.2f}", ha="center", va="bottom" if v >= 0 else "top", fontsize=8)
+    a_.axhline(0, c=REF, lw=0.8); a_.set_title(title, fontsize=11); a_.set_ylim(-2, 3)
+    a_.text(3.45, 0.5, "allowed\nrange", fontsize=8, color="dimgray", ha="right", va="center")
+    plt.tight_layout(); plt.show()
+```
+
+The row does add up to one, but I get "probabilities" of 2.5 and −1.5,
+and probabilities need to stay in the range of zero to one (the grey band).
+And a row like `[0.3, −0.2, 0.1, −0.2]` adds up to zero, and if they add up
+to zero, dividing by the sum is impossible. And both of those come from the
+negative scores.
+
+I needed something that makes any number positive but keeps the order, so
+a bigger score stays bigger. And that's $e^x$ (the last chart).
+
+:::
+
+Search should work both ways, right? So we do the same thing down each
+column too (which photo is mine?):
+
+$$
+\begin{aligned}
+P^{\text{row}}_{ij} &= \frac{e^{S_{ij}}}{\sum_k e^{S_{ik}}} \\[4pt]
+P^{\text{col}}_{ij} &= \frac{e^{S_{ij}}}{\sum_k e^{S_{kj}}}
+\end{aligned}
+$$
+
+```{python}
+#| output: false
+p_rows = sim.softmax(dim=1)   # every row sums to 1
+p_cols = sim.softmax(dim=0)   # every column sums to 1
+print("row sums:   ", p_rows.sum(dim=1))
+print("column sums:", p_cols.sum(dim=0))
+print("p(right caption | photo):", p_rows.diagonal())
+print(f"pure guessing would be 1/N = {1/N:.3f}")
+```
+
+This is a **softmax**, over the rows and over the columns. Here it is on the
+grid from step 3, every row and every column at the same time, because
+that's how it actually runs:
+
+```{python}
+#| code-summary: "Code for the animation"
+#| output: false
+def softmax_grids(M, name, left_title, loss=False):
+    """The grid M (top left), the softmax along each row (top right) with each row's bars between
+    them, and the softmax down each column (bottom left) with each column's bars between them.
+    Every row and every column at once, the way it actually runs. With loss=True it carries on:
+    every row's and column's −log p of the diagonal, their two averages, and (rows + columns) ÷ 2."""
+    P_r, P_c = M.softmax(1), M.softmax(0)
+    c_r = -M.double().log_softmax(1).diagonal()             # exact −log p, even when p rounds to 1
+    c_c = -M.double().log_softmax(0).diagonal()
+    def num(v):                                              # tiny losses as 4e-4, not 0.00
+        return f"{v:.2f}" if v >= 0.005 else f"{v:.1e}".replace("e-0", "e-")
+    WU, HU = (15.8, 17.0) if loss else (14.2, 15.1)        # figure size in grid cells
+    W = 6.4; H = W * HU / WU; U = 1 / WU
+    fig = plt.figure(figsize=(W, H))
+    def box(x, y, w, h):                                     # in cell units from the top left
+        return fig.add_axes([x * U, 1 - (y + h) / HU, w * U, h / HU])
+    gS, gR, gC = box(1.1, 1.9, 5, 5), box(8.9, 1.9, 5, 5), box(1.1, 9.7, 5, 5)
+    rows = [box(6.3, 1.9 + i + 0.12, 2.4, 0.76) for i in range(5)]
+    cols = [box(1.1 + j + 0.12, 7.0, 0.76, 2.5) for j in range(5)]
+    ov = box(0, 0, WU, HU); ov.set_zorder(10); ov.patch.set_alpha(0)
+    vmax = M.abs().max().item()
+    def grid(ax, M_, cmap, vmin, vmax_, filled, mark=None, axis=None, top_labels=False, left_labels=False, diag=False):
+        ax.clear()
+        shown = torch.full_like(M_, float("nan"))
+        for i in range(5):
+            for j in range(5):
+                if filled(i, j): shown[i, j] = M_[i, j]
+        ax.imshow(shown, cmap=cmap, vmin=vmin, vmax=vmax_)
+        for i in range(5):
+            for j in range(5):
+                if filled(i, j):
+                    ax.text(j, i, f"{M_[i, j]:.2f}", ha="center", va="center", fontsize=7.5,
+                            color="white" if abs(M_[i, j]) > 0.6 * max(abs(vmin), vmax_) else "black")
+            ax.add_patch(plt.Rectangle((i - .5, i - .5), 1, 1, fill=False, lw=2.5 if diag else 1, ec=MAIN if diag else REF))
+        if mark is not None:
+            r = (-.5, mark - .5, 5, 1) if axis == "row" else (mark - .5, -.5, 1, 5)
+            ax.add_patch(plt.Rectangle(r[:2], r[2], r[3], fill=False, lw=2.5, ec=MAIN))
+        ax.set_xticks(range(5), NAMES if top_labels else [""] * 5, fontsize=7.5)
+        ax.set_yticks(range(5), NAMES if left_labels else [""] * 5, fontsize=7.5)
+        ax.xaxis.tick_top(); ax.tick_params(length=0)
+    def small(ax, v, lo, hi, vertical, on):
+        ax.clear(); ax.axis("off")
+        if v is None: return
+        al = 1.0 if on else 0.4
+        if vertical:   # one row: bars side by side, like the row they came from
+            ax.bar(range(5), v, color=COLORS[:5], width=0.75, alpha=al); ax.set_ylim(lo, hi); ax.set_xlim(-0.6, 4.6)
+            ax.axhline(0, c=REF, lw=0.5)
+        else:          # one column: bars stacked down, like the column they came from
+            ax.barh(range(5), v, color=COLORS[:5], height=0.75, alpha=al); ax.set_xlim(lo, hi); ax.set_ylim(4.6, -0.6)
+            ax.axvline(0, c=REF, lw=0.5)
+    def cell(x, y, v, label=None, bold=False):
+        ov.add_patch(plt.Rectangle((x, y), 1, 1, fc=plt.get_cmap(PROBS)(min(v / 4, 1)), ec=MAIN if bold else REF, lw=2 if bold else 0.8))
+        ov.text(x + 0.5, y + 0.5, num(v), ha="center", va="center", fontsize=7.5 if v >= 0.005 else 6, weight="bold" if bold else "normal",
+                color="white" if v > 2.4 else "black")
+    seg = 4 if loss else 1                                   # softmax; then −log p, averages, ÷ 2
+    pmax = max(P_r.max(), P_c.max()).item() * 1.1
+    def frame(t):
+        k = min(int(t), seg - 1); e = t - k
+        e1, e2 = (ease(min(e * 2, 1)), ease(max(e * 2 - 1, 0))) if k == 0 else (1.0, 1.0)
+        done = e2 > 0.95
+        grid(gS, M, SCORES, -vmax, vmax, lambda i, j: True, top_labels=True, left_labels=True)
+        grid(gR, P_r, PROBS, 0, 1, lambda i, j: done, top_labels=True, diag=k >= 1)
+        grid(gC, P_c, PROBS, 0, 1, lambda i, j: done, left_labels=True, diag=k >= 1)
+        def morph(x):                                        # float64, and the exact softmax at the end:
+            x = x.double(); ex = x.exp()                     # e^x reaches ~1e7 at e^t = 34, and float32
+            v = x.softmax(0) if e2 > 0.995 else lerp(lerp(x, ex, e1), ex / ex.sum(), e2)   # lerp lost the 1
+            return v, min(0, v.min().item()) * 1.15, max(v.max().item() * 1.15, pmax)
+        for i in range(5):                                   # every row at the same time
+            v, lo, hi = morph(M[i]); small(rows[i], v, lo, hi, True, k == 0)
+        for j in range(5):                                   # and every column
+            v, lo, hi = morph(M[:, j]); small(cols[j], v, lo, hi, False, k == 0)
+        gS.set_title(left_title, fontsize=9, pad=14)
+        gR.set_title("softmax along each row", fontsize=9, pad=14)
+        gC.set_xlabel("softmax down each column", fontsize=9)
+        ov.clear(); ov.axis("off"); ov.set_xlim(0, WU); ov.set_ylim(HU, 0)
+        if k == 0:
+            st = ("the scores" if e1 < 0.05 else "$e^x$: all positive" if e2 < 0.05 else "÷ each total: adds up to 1")
+            head = f"every row and every column at once: {st}"
+            note = ("every row adds up to 1 (top right)\nevery column adds up to 1 (bottom left)" if done else
+                    "all the rows and all the columns\nare done at the same time")
+        else:
+            head = ["−log p of every right answer, all at once", "average each side",
+                    "add the two averages, divide by 2"][k - 1]
+            note = None
+        ov.text(WU / 2, 0.45, head, ha="center", va="center", fontsize=9.5, color="#333333")   # plain stage label
+        if note: ov.text(8.4 if loss else 7.3, 12.2, note, ha="left", va="center", fontsize=9.5, color="dimgray", linespacing=1.6)
+        if loss and k >= 1:
+            ov.text(14.8, 1.75, "−log p", ha="center", va="bottom", fontsize=8, color=MAIN)
+            ov.text(0.95, 15.95, "−log p", ha="right", va="center", fontsize=8, color=MAIN)
+            for i in range(5): cell(14.3, 1.9 + i, c_r[i].item())
+            for j in range(5): cell(1.1 + j, 15.45, c_c[j].item())
+            if k >= 2:
+                cell(14.3, 7.3, c_r.mean().item(), bold=True)
+                ov.text(14.15, 7.8, "rows\naverage", ha="right", va="center", fontsize=8, color=MAIN)
+                cell(6.6, 15.45, c_c.mean().item(), bold=True)
+                ov.text(7.75, 15.95, "columns\naverage", ha="left", va="center", fontsize=8, color=MAIN)
+            if k >= 3:
+                a_ = ease(min(e * 2, 1)) if t < seg else 1
+                cx, cy = 11.6, 12.6
+                for (x0, y0) in [(14.8, 8.3), (7.4, 15.45)]:
+                    ov.annotate("", (lerp(x0, cx + (0.9 if x0 > cx else -0.9), a_), lerp(y0, cy + (-0.5 if y0 < cy else 0.5), a_)),
+                                (x0, y0), arrowprops=dict(arrowstyle="-|>", color=MAIN, lw=2))
+                if a_ >= 1:
+                    L_ = (c_r.mean() + c_c.mean()).item() / 2
+                    ov.text(cx, cy, f"({num(c_r.mean().item())} + {num(c_c.mean().item())}) ÷ 2\n= {num(L_)}\nthe loss", ha="center",
+                            va="center", fontsize=11, color=MAIN, weight="bold", linespacing=1.5,
+                            bbox=dict(boxstyle="round,pad=0.5", fc="white", ec=MAIN, lw=1.5))
+    per = 30
+    start = 1 if loss else 0                                 # the loss picks up where step 4 left off
+    first = 0.999 if loss else 0.0                           # open on the finished softmax
+    seq = [first] * 8 + [k / per for k in range(start * per, seg * per + 1)] + [float(seg)] * 30
+    save_gif(fig, frame, seq, f"figs/{name}.gif", 10)
+    plt.close(fig)
+softmax_grids(S5, "step4-softmax", "similarity")
+```
+
+![The trained model's cosines from step 3, before any temperature. The weights are fully trained; it's the −1 to 1 range that keeps it flat.](figs/step4-softmax.gif){fig-align="center"}
+
+The right answer already gets the biggest share in every row and column, but
+only about `{python} f"{100 * S5.softmax(1).diagonal().mean():.0f}%"`, against
+20% for guessing between five. That's because cosines only go from −1 to 1,
+and it's what step 5 fixes.
+
+
+::: {.callout-tip collapse="true" title="What if two captions of the same photo end up in one batch?"}
+
+COCO has five captions per photo. Say two captions of the same dog photo
+end up in one batch, so that row has two right answers. You might expect it
+to be kind of split-brain, where whichever one had the highest score just
+gets amplified and the other one degrades more or less at random. But the
+labels decide it. Only the diagonal caption counts as
+right, so the other dog caption gets pushed away every time. And the loss
+can never get to zero, because two equally good answers have to share the
+probability:
+
+```{python}
+two_right = torch.tensor([5.0, 5.0] + [-5.0] * 6)   # two equally good captions, six bad ones
+p_two = two_right.softmax(0)
+fig, ax = plt.subplots(figsize=(7, 2.6))
+ax.bar(["dog caption 1\n(labelled)", "dog caption 2"] + [f"other {i}" for i in range(1, 7)], p_two,
+       color=[MAIN, PHOTO] + [BOTH] * 6, ec=REF, lw=0.6)
+ax.set_ylim(0, 1); ax.set_ylabel("probability"); ax.tick_params(labelsize=8)
+ax.set_title(f"best case: p(labelled) = {p_two[0]:.2f}, so the loss can't go below {-torch.log(p_two[0]):.2f}", fontsize=10)
+plt.tight_layout(); plt.show()
+```
+
+That's why I only use one caption per photo in each batch, and pick a
+different one each epoch.
+
+:::
+
+::: {.callout-tip collapse="true" title="Isn't this the same normalising as step 2?"}
+
+Softmax makes things sum to one, and the cosine divides by the product of
+the two vectors' lengths, so it can look like a sum and a product doing the
+same job. They aren't really the same thing. L2 normalisation divides one vector by its
+own length, so its squares add up to 1, and the product in the cosine is
+just two of those done at once. Softmax divides by the total, so the
+values add up to 1.
+
+:::
+
+::: {.callout-tip collapse="true" title="Does it have to be e?"}
+
+No. Any base bigger than 1 works,
+and $e$ does make the derivative nice, since $e^x$ is its own derivative. But
+another base doesn't change anything, because
+
+$$
+b^x = e^{x \ln b}
+$$
+
+so using base $b$ is the same as multiplying every score by $\ln b$ first and
+then using $e$. And multiplying every score by one number is exactly what the
+next step does anyway.
+
+:::
+
+## 5. Temperature
+
+```{python}
+#| code-summary: "Code for the animation"
+#| output: false
+animate(5, anim_temperature, "step5-temperature", "× eᵗ", n=48, legend_on=False)
+```
+
+![](figs/step5-temperature.gif){fig-align="center"}
+
+But cosines only go from −1 to 1. Take a batch of 8 captions. Even a perfect
+row, with the right caption at 1 and the other 7 at −1, only gets 51%. And it
+gets worse the more captions there are in the batch. With 3 captions it's 79%,
+but with the 4,096 we train on it's under 0.2%.
+
+::: {.callout-tip collapse="true" title="How good can a perfect row get without scaling?"}
+
+
+```{python}
+perfect = torch.tensor([1.0] + [-1.0] * 7)
+fig, ax = plt.subplots(figsize=(7, 2.6))
+ax.bar(["right"] + [f"wrong {i}" for i in range(1, 8)], perfect.softmax(0), color=[MAIN] + [BOTH] * 7, ec=REF, lw=0.6)
+ax.set_ylim(0, 1); ax.set_ylabel("probability"); ax.tick_params(labelsize=8)
+ax.set_title(f"a perfect row of 8: right = 1, wrong = −1  →  p(right) = {perfect.softmax(0)[0]:.2f}", fontsize=10)
+plt.tight_layout(); plt.show()
+```
+
+These numbers are easy to mix up. Take a 3×3 grid, 1 on the diagonal and
+−1 everywhere else, with no temperature. Each row's softmax gives the right
+caption 79%, and $-\log 0.79$ is 0.24. That 0.24 is the loss, not a 24%
+probability. And 79% with 3 captions is the same perfect row as 51% with 8,
+so the number only means something once you say how many captions are in
+the row.
+
+That grid can't actually happen either. If photo 2 is at −1 from caption 3,
+they point in exactly opposite directions, and so do photo 3 and caption 2.
+Then photo 2 and photo 3 point the same way, so they can't disagree about
+caption 2. With length-1 vectors you can't have every wrong pair at −1, so
+it's only good for the softmax arithmetic.
+
+:::
+
+We multiply every score by one learned number, $e^t$, before the softmax.
+
+::: {.callout-tip collapse="true" title="Why eᵗ and not just t?"}
+
+Why have both $t$ and $\tau$, when they seem like the same thing? They
+aren't two separate things. $\tau = 1/e^t$,
+so multiplying by $e^t$ is the same as dividing by $\tau$, and the model only
+ever learns $t$. The only reason we exponentiate $t$ is to keep the multiplier
+positive. $t$ can be any number at all, but
+$e^t$ stays positive whatever it ends up being, so multiplying by it can
+never flip the scores round. It's usually capped at 100.
+
+:::
+
+```{python}
+#| output: false
+t = nn.Parameter(torch.tensor(math.log(1 / 0.07)))
+print(f"t = {t.item():.3f}   multiplier e^t = {t.exp().item():.2f}")
+print(f"the perfect row now:  p(right) = {(perfect * t.exp()).softmax(0)[0]:.4f}")
+
+logits = sim * t.exp()
+p_rows = logits.softmax(dim=1)
+p_cols = logits.softmax(dim=0)
+print("our batch, p(right caption | photo):", p_rows.diagonal())
+```
+
+But multiplying by $e^t$ also blows up random differences, so before
+training some answers look confident for no reason. This number is
+called the **temperature**, usually written $\tau = 1/e^t$. It starts at
+14.3 ($\tau = 0.07$), and in my run it went up to about `{python} f"{SCALE:.0f}"`. The paper
+learns $t$ rather than $\tau$ for the same reason as above, and the scores
+after multiplying are called the **logits**.
+
+::: {.callout-tip collapse="true" title="Why does multiplying make it sharper?"}
+
+Going from $\tau = 1$ to $\tau = 0.1$ makes every score ten times larger
+before the softmax, and the biggest one ends up with more of the
+probability. That's because $e^x$ grows faster the bigger $x$ gets. Multiplying by 10
+turns a gap of 0.1 into a gap of 1, and $e^{1}$ is about 2.7 times $e^{0}$,
+where $e^{0.1}$ is only 1.1 times. So `[0.1, 0.2, 0.3]` gives 30%, 33% and
+37%, but times 10 it's `[1, 2, 3]`, which gives 9%, 24% and 67%.
+
+It's easy to think multiplying by 10 does nothing to the gaps between the
+scores. That's true if you add 10, but multiplying makes every gap ten times
+bigger, and the gaps are all the softmax cares about.
+
+:::
+
+::: {.callout-tip collapse="true" title="Why not just start with a really big multiplier?"}
+
+If a bigger $e^t$ makes the right
+caption's probability closer to 1, why not just start it huge? Because
+before training the scores are mostly random. A huge multiplier would make
+the model really confident about matches that are just noise, and the loss
+would push hard on those. Starting at 14.3 and letting it learn means it
+only gets sharper once the right captions are actually the highest scores.
+
+:::
+
+::: {.callout-tip collapse="true" title="Does a low loss mean they're closely aligned?"}
+
+Not necessarily. The loss only sees the cosines multiplied by $e^t$, and it
+only cares whether the right caption beats the others. So it can't tell
+"closely aligned with a high temperature" from "loosely aligned with a low
+temperature". To see which one my run did, I took the projections saved
+after every epoch and scored the 5,000 test photos against the first
+caption written for each. That's one right answer per photo instead of five,
+which is why the numbers here are lower than the 60% in the results.
+
+```{python}
+#| code-summary: "Code for the chart"
+I0, T0 = E["img"].float(), E["txt"][:, 0].float()        # 5,000 test photos, first caption each
+lab0 = torch.arange(len(I0))
+def epoch_stats(f, scale=None):
+    S = F.normalize(I0 @ f["W_i"].float().T, dim=-1) @ F.normalize(T0 @ f["W_t"].float().T, dim=-1).T
+    s = math.exp(float(f["t"])) if scale is None else scale
+    L = S.double() * s
+    loss = ((F.cross_entropy(L, lab0) + F.cross_entropy(L.T, lab0)) / 2).item()
+    return S.diagonal().mean().item(), (S.argmax(1) == lab0).float().mean().item(), s, loss
+ALN = {f["epoch"]: epoch_stats(f) for f in RUN["snaps"]}
+EB = min(ALN, key=lambda k: abs(k - (RUN["best_epoch"] + 1)))           # the epoch the post keeps
+ALN_B14 = epoch_stats(next(f for f in RUN["snaps"] if f["epoch"] == EB), scale=1 / 0.07)
+ep_ = [k for k in sorted(ALN) if k > 0]
+fig, ax = plt.subplots(figsize=(5.2, 3))
+ax.plot(ep_, [ALN[k][0] for k in ep_], c=MAIN)
+ax.set_ylim(0, 1); ax.set_xlabel("epoch"); ax.set_title("average cosine of the right pairs (test photos)", fontsize=11)
+plt.tight_layout(); plt.show()
+```
+
+After the first epoch the right pairs are at a cosine of
+`{python} f"{ALN[1][0]:.2f}"`, and the right caption comes first for
+`{python} f"{100 * ALN[1][1]:.0f}%"` of the photos. By the epoch I kept, the
+cosine has dropped to `{python} f"{ALN[EB][0]:.2f}"`, but the right caption
+comes first `{python} f"{100 * ALN[EB][1]:.0f}%"` of the time, and $e^t$ has
+gone from 14.3 to `{python} f"{ALN[EB][2]:.0f}"`. So the pairs get looser
+while the temperature goes down, and the two depend on each other. With
+those late weights but $e^t$ put back to 14.3, the loss goes from
+`{python} f"{ALN[EB][3]:.2f}"` up to `{python} f"{ALN_B14[3]:.2f}"`. It's
+only one run, but the loss isn't asking for the pairs to be as close as
+possible, only for the right one to come out on top.
+
+:::
+
+## 6. Symmetric cross-entropy
+
+```{python}
+#| code-summary: "Code for the animation"
+#| output: false
+softmax_grids(S5 * SCALE, "step6-loss", "similarity × learned eᵗ", loss=True)
+def five_loss(M):   # symmetric cross-entropy on the 5-photo grid
+    M = M.double()
+    return ((-M.log_softmax(1).diagonal()).mean() + (-M.log_softmax(0).diagonal()).mean()).item() / 2
+L5_BEFORE, L5_AFTER = five_loss(S5_rnd / 0.07), five_loss(S5 * SCALE)
+```
+
+```{python}
+#| output: false
+# The listing picture for the blog page: five test photos on top, their captions shuffled
+# underneath, and a line from each photo to each caption as thick as the trained model's
+# probability for that pair (scores × learned e^t, softmax along each photo's row).
+P_th = (S5.double() * SCALE).softmax(1)
+order = [2, 4, 0, 3, 1]                                   # caption shown in each slot
+fig = plt.figure(figsize=(12, 5.4)); ax = fig.add_axes([0, 0, 1, 1]); ax.axis("off")
+ax.set_xlim(0, 5); ax.set_ylim(0, 1)
+for r in range(5):                                        # photos across the top
+    t = fig.add_axes([r / 5 + 0.02, 0.62, 0.16, 0.36]); t.imshow(THUMBS[r]); t.set_xticks([]); t.set_yticks([])
+    for sp in t.spines.values(): sp.set_edgecolor(COLORS[r]); sp.set_linewidth(4)
+for slot, c in enumerate(order):                          # captions along the bottom
+    ax.text(slot + 0.5, 0.2, textwrap.fill(CAPS[c], 22), ha="center", va="top", fontsize=13,
+            color=COLORS[c], linespacing=1.15)
+for r in range(5):
+    for slot, c in enumerate(order):
+        p_ = P_th[r, c].item()
+        ax.plot([r + 0.5, slot + 0.5], [0.6, 0.23], c=COLORS[r] if r == c else BOTH,
+                lw=1 + 7 * p_, alpha=0.25 + 0.75 * p_, solid_capstyle="round", zorder=3 if r == c else 1)
+fig.savefig("figs/thumbnail.png", dpi=110, facecolor="white")
+plt.close(fig)
+```
+
+![The same trained cosines as step 4, now multiplied by the learned temperature. Same weights, so the diagonal of almost 1s comes from the temperature.](figs/step6-loss.gif){fig-align="center"}
+
+This is the same five photos and captions as the softmax picture, but now
+the scores are multiplied by the learned $e^t$ (about `{python} f"{SCALE:.0f}"`) first. The weights
+haven't changed, only the multiplier, and now the right answers take almost
+all the probability.
+
+The loss only looks at one number in each row, the one on the diagonal
+(outlined), which is the probability it gave the right caption. It isn't an
+average of all the probabilities. Each one gets scored $-\log p$, which is 0
+if the right caption got all the probability and gets bigger the less it
+got.
+
+We average those over the rows (right of the top grid), do the same
+down the columns (under the bottom grid), and then add the two averages
+together and divide by two. For these five
+the trained model is so sure that the loss is about `{python} f"{L5_AFTER:.0e}".replace("e-0", "e-")`, basically
+zero. Before training, with random $W$s and $e^t = 1/0.07$, the same five
+pairs gave `{python} f"{L5_BEFORE:.2f}"`. These five are easy ones though. Over batches of
+4,096 validation photos the trained loss is about `{python} f"{min(v['val_loss'] for v in RUN['val']):.1f}"`, against
+`{python} f"{math.log(4096):.1f}"` for guessing ($\ln 4096$):
+
+$$
+\begin{aligned}
+\mathcal{L}_i &= -\tfrac1N \textstyle\sum_n \log P^{\text{row}}_{nn} \\
+\mathcal{L}_t &= -\tfrac1N \textstyle\sum_n \log P^{\text{col}}_{nn} \\
+\mathcal{L} &= \tfrac12 (\mathcal{L}_i + \mathcal{L}_t)
+\end{aligned}
+$$
+
+Only the diagonal shows up in the formula, but a diagonal probability can
+only go up if the rest of its row and column go down. So every step kind of
+pulls the true pairs together and pushes them away from everything else.
+And doing the columns as well stops two captions piling onto the same photo.
+
+```{python}
+#| output: false
+loss_i = -torch.log(p_rows.diagonal()).mean()
+loss_t = -torch.log(p_cols.diagonal()).mean()
+loss = (loss_i + loss_t) / 2
+print(f"photo → caption: {loss_i:.4f}   caption → photo: {loss_t:.4f}   together: {loss:.4f}")
+print(f"ln N = {math.log(N):.4f}")
+```
+
+::: {.callout-tip collapse="true" title="Why the average and not the sum?"}
+
+If we added them up instead, the loss would just get bigger with the batch
+size, and so would the size of every update. Taking the mean keeps the loss
+the same size whether the batch is 8 or 4,096.
+
+:::
+
+::: {.callout-tip collapse="true" title="Can PyTorch do this for me?"}
+
+PyTorch's `F.cross_entropy` does the softmax and the $-\log$ in one go, if
+you tell it where the right answer is in each row. That's the diagonal, so
+the labels are just $0, 1, \dots, N-1$. Same number as doing it by hand:
+
+```{python}
+#| output: false
+labels = torch.arange(N)
+builtin = (F.cross_entropy(logits, labels) + F.cross_entropy(logits.T, labels)) / 2
+print(f"by hand: {loss:.4f}   built in: {builtin:.4f}")
+```
+
+:::
+
+This is **cross-entropy**, and since it goes both ways, **symmetric
+cross-entropy**. The general cross-entropy is $-\sum_k p_k \log q_k$, but
+here the right answer is just one caption, so every wrong caption gets
+multiplied by zero and only $-\log q_{\text{right}}$ is left. So it essentially
+turns into the negative log loss.
+
+By the end of working through it I could say the whole thing in one go.
+Softmax along every row, and that's one set of probabilities, photo to
+caption. Softmax down every column, and that's another, caption to photo.
+Take $-\log$ of the diagonal in each, average within each, and then add the
+two averages together and divide by two. You'll also see this kind of loss
+called **InfoNCE**.
+
+## The code
+
+All six steps fit in about ten lines. This is the pseudocode from the paper
+([Radford et al., 2021](https://arxiv.org/abs/2103.00020), Figure 3), with the
+maths for each line next to it:
+
+| Pseudocode | Maths |
+|:---|:---|
+| `I_f = image_encoder(I)` | $I_f \in \mathbb{R}^{N \times d_i}$ (frozen) |
+| `T_f = text_encoder(T)` | $T_f \in \mathbb{R}^{N \times d_t}$ (frozen) |
+| `I_e = l2_normalize(np.dot(I_f, W_i), axis=1)` | $I_e = \dfrac{I_f W_i}{\lVert I_f W_i \rVert}$ |
+| `T_e = l2_normalize(np.dot(T_f, W_t), axis=1)` | $T_e = \dfrac{T_f W_t}{\lVert T_f W_t \rVert}$ |
+| `logits = np.dot(I_e, T_e.T) * np.exp(t)` | $\text{logits} = I_e T_e^{\top} \, e^{t}$ |
+| `labels = np.arange(n)` | $0, 1, \dots, N-1$ (the diagonal) |
+| `loss_i = cross_entropy_loss(logits, labels, axis=0)` | $\mathcal{L}_i = -\tfrac1N \sum_n \log P^{\text{row}}_{nn}$ |
+| `loss_t = cross_entropy_loss(logits, labels, axis=1)` | $\mathcal{L}_t = -\tfrac1N \sum_n \log P^{\text{col}}_{nn}$ |
+| `loss = (loss_i + loss_t)/2` | $\mathcal{L} = \tfrac12 (\mathcal{L}_i + \mathcal{L}_t)$ |
+
+`cross_entropy_loss` applies the softmax itself, so $P^{\text{row}} = \operatorname{softmax}(\text{logits})$ along each row (and $P^{\text{col}}$ down each column).
+
+Only $W_i$, $W_t$ and $t$ learn, which is $(3072 + 4096) \times 256 + 1 = 1{,}835{,}009$ numbers.
+
+::: {.callout-tip collapse="true" title="What does my PyTorch version look like?"}
+
+```{python}
+#| echo: true
+#| code-fold: false
+class CLIP(nn.Module):
+    def __init__(self, d_img=3072, d_txt=4096, d_e=256, tau=0.07):
+        super().__init__()
+        self.W_i = nn.Linear(d_img, d_e, bias=False)            # step 1: projections
+        self.W_t = nn.Linear(d_txt, d_e, bias=False)
+        self.t = nn.Parameter(torch.tensor(math.log(1 / tau)))  # step 5: temperature, e^t = 1/τ
+
+    def forward(self, I_f, T_f):                                 # frozen encoder outputs
+        I_e = F.normalize(self.W_i(I_f), dim=-1)                 # steps 1-2
+        T_e = F.normalize(self.W_t(T_f), dim=-1)
+        logits = I_e @ T_e.T * self.t.exp()                      # steps 3 and 5
+        labels = torch.arange(len(I_f))                          # the diagonal
+        loss_i = F.cross_entropy(logits, labels)                 # steps 4 and 6, rows
+        loss_t = F.cross_entropy(logits.T, labels)               # and columns
+        return (loss_i + loss_t) / 2, logits
+```
+
+:::
+
+::: {.callout-tip collapse="true" title="Is the loss the model?"}
+
+No. Two matrices in and one number out is the loss, not the model. The
+model is the two encoders and the projections. The loss is only how you train them, so once
+it's trained you don't need it at all. And it has to be two matrices: with
+one pair the grid is 1×1, the softmax is always 1 and the loss is always 0.
+
+And the loss doesn't have anything in it to train. What gets
+trained is $W_i$, $W_t$ and $t$, and the loss is just the score.
+
+:::
+
+::: {.callout-tip collapse="true" title="Why does the loss start near ln N?"}
+
+The loss starts near $\ln N$. A model with no idea gives every answer
+$1/N$, and $-\log(1/N) = \ln N$. So $\ln N$ is the score for just guessing,
+and it depends on the batch size: 2.08 for 8 pairs, 5.55 for 256.
+
+```{python}
+#| fig-cap: "An untrained model's loss follows ln N at every batch size."
+sizes = [2, 4, 8, 16, 32, 64, 128, 256, 512]
+untrained = [CLIP(D_IMG, D_TXT)(torch.randn(n, D_IMG), torch.randn(n, D_TXT))[0].item() for n in sizes]
+plt.figure(figsize=(5, 3))
+plt.plot(sizes, [math.log(n) for n in sizes], ls="--", c=REF, label="ln N")
+plt.plot(sizes, untrained, "o-", c=MAIN, label="untrained, e^t = 14.3")
+plt.xscale("log", base=2); plt.xlabel("batch size N"); plt.ylabel("loss"); plt.legend()
+plt.tight_layout(); plt.show()
+```
+
+It actually starts a bit above $\ln N$, because the temperature exaggerates the
+random scores. The same small gap (0.30 for the right caption, 0.20 for the
+rest) means really different things at different temperatures:
+
+```{python}
+gap_row = torch.tensor([0.30] + [0.20] * 7)
+taus = torch.logspace(-2.3, 0, 200)
+p_right = torch.stack([(gap_row / tau).softmax(0)[0] for tau in taus])
+fig, ax = plt.subplots(figsize=(7, 2.8))
+ax.plot(taus, p_right, c=MAIN)
+ax.axhline(1 / 8, ls="--", c=REF); ax.text(1, 1 / 8 + 0.03, "guessing", ha="right", fontsize=8)
+ax.axvline(0.07, ls=":", c=OTHER); ax.text(0.064, 0.3, "τ = 0.07", color=OTHER, fontsize=8)
+ax.set_xscale("log"); ax.invert_xaxis(); ax.set_ylim(0, 1.05)
+ax.set_xlabel("temperature τ  (sharper →)"); ax.set_ylabel("p(right caption)")
+plt.tight_layout(); plt.show()
+```
+
+If it's too soft you can't see the gap, and if it's too sharp the noise
+looks like certainty, so that's why the temperature gets learned.
+
+:::
+
+## Results
+
+I gave it the 5,000 test photos and their 25,000 captions, none of which it
+saw in training. Every COCO photo comes with 5 captions that people wrote
+for it, so those 5 are the right answers.
+
+For each photo I rank all 25,000 captions and check whether one of its 5 is
+at the top, in the top 5 or in the top 10. And the other way round, for each
+caption, is its photo near the top of the 5,000? This is the standard
+retrieval score, called **Recall@K** (R@1, R@5 and R@10).
+
+```{python}
+T = RUN["test"]
+for d_, title in [("i2t", "photo → caption"), ("t2i", "caption → photo")]:
+    fig, a_ = plt.subplots(figsize=(5.2, 3))
+    x = torch.arange(3)
+    for k, (name, c) in enumerate([("random", BOTH), ("untrained", OTHER), ("trained", MAIN)]):
+        vals = [T[name][f"{d_}@{r}"] for r in (1, 5, 10)]
+        a_.bar(x + (k - 1) * 0.27, vals, 0.27, color=c, ec=REF, lw=0.5, label=name)
+        for xi, v in zip(x, vals):
+            a_.text(xi + (k - 1) * 0.27, v + 0.02, f"{100 * v:.0f}%", ha="center", fontsize=8)
+    a_.set_xticks(x, ["top 1", "top 5", "top 10"]); a_.set_ylim(0, 1.15); a_.set_title(title, fontsize=12)
+    a_.legend(frameon=False, fontsize=9, ncol=3, loc="upper left")
+    plt.tight_layout(); plt.show()
+```
+
+The untrained projections are as bad as guessing (`{python} f"{100 * RUN['test']['untrained']['i2t@1']:.1f}%"` for top 1). After
+training, a photo's caption comes first `{python} f"{100 * RUN['test']['trained']['i2t@1']:.0f}%"` of the
+time and is in the top 10 `{python} f"{100 * RUN['test']['trained']['i2t@10']:.0f}%"` of the time, out of 25,000. The other way
+round, a caption's photo comes first `{python} f"{100 * RUN['test']['trained']['t2i@1']:.0f}%"` of the time, out of 5,000.
+
+For comparison, the paper's biggest CLIP gets 58% and 38% at R@1 on this
+same test set, without ever training on COCO. Mine trained on COCO's own
+training photos, so it isn't a fair fight, but it's in the same ballpark
+from 1,835,009 trained numbers.
+
+Most of that is learned early. On the validation photos R@1 climbs for the
+first 10 or so epochs and then flattens out, while the temperature keeps
+going down the whole way ($e^t$ goes from 14.3 to about `{python} f"{SCALE:.0f}"`). So the projections
+keep changing after the ranking has mostly settled, which is the
+"Does a low loss mean they're closely aligned?" question in step 5.
+
+::: {.callout-tip collapse="true" title="What do the training curves look like?"}
+
+The training itself is in `scripts/train_post.py` in the [GitHub repo](https://github.com/RoshBeed/clip): 113,287 training photos,
+one random caption per photo each epoch, batch 4,096, 50 epochs.
+
+```{python}
+V = RUN["val"]
+ep = [v["epoch"] for v in V]
+NB = RUN["settings"]["batch"]
+fig, ax = plt.subplots(figsize=(5.2, 3))
+ax.plot(ep, [v["train_loss"] for v in V], c=OTHER, label="training photos")
+ax.plot(ep, [v["val_loss"] for v in V], c=MAIN, label="validation photos")
+ax.axhline(math.log(NB), ls="--", c=REF); ax.text(49, math.log(NB) - 0.5, f"ln {NB} (guessing)", ha="right", fontsize=9)
+ax.set_title("loss", fontsize=11); ax.set_xlabel("epoch"); ax.legend(frameon=False, fontsize=9)
+plt.tight_layout(); plt.show()
+fig, ax = plt.subplots(figsize=(5.2, 3))
+ax.plot(ep, [v["i2t@1"] for v in V], c=MAIN, label="photo → caption")
+ax.plot(ep, [v["t2i@1"] for v in V], c=OTHER, label="caption → photo")
+ax.set_title("right answer first (validation)", fontsize=11); ax.set_xlabel("epoch")
+ax.set_ylim(0, 0.6); ax.legend(frameon=False, fontsize=9)
+plt.tight_layout(); plt.show()
+H = RUN["hist"]
+fig, ax = plt.subplots(figsize=(5.2, 3))
+ax.plot([h["step"] / (len(H) / 50) for h in H], [h["tau"] for h in H], c=MAIN)
+ax.set_title("temperature τ", fontsize=11); ax.set_xlabel("epoch")
+plt.tight_layout(); plt.show()
+```
+
+Guessing would score $\ln 4096 \approx 8.3$ (the dashed line), and after
+just one epoch it's already well below that. After that the training loss
+keeps going down while the validation loss flattens out, and the gap between
+them is the part it memorised. It never got worse on validation, and the
+best epoch was `{python} RUN["best_epoch"] + 1` of 50.
+
+:::
+
+::: {.callout-tip collapse="true" title="Why does training take minutes when the overnight run took hours?"}
+
+There are really two separate jobs:
+
+1. **Running the frozen models.** Every photo goes through DINOv2-giant and
+   every caption goes through Qwen3-Embedding-8B, once, and the outputs
+   ($I_f$ and $T_f$) get saved to disk. These are big models, about 1.1
+   billion numbers for the image model and 8 billion for the text model, and
+   there are 123,287 photos and 616,435 captions. That's the slow part: about
+   3 and a half hours for the photos and 6 hours for the captions on my Mac
+   Studio. Nothing is learned here.
+2. **Training.** Only $W_i$, $W_t$ and $t$ change, and since the two models
+   are frozen, their outputs never change either. Every epoch just reuses
+   the saved numbers, and each step is a few matrix multiplies. That's a
+   few minutes.
+
+I usually think of training as the slow part, but here the models are so
+big and already trained that running them once is slower than all of the
+training. All 5 captions of every photo get encoded, and each epoch pairs
+every photo with one of its 5 at random, so they all get used.
+
+The real CLIP doesn't get to do this. It trains both models too, so every
+step has to run them forwards and backwards on every image and caption, and
+the paper's biggest model took 12 days on 256 GPUs.
+
+:::
+
+
+And I think this is the bit that clicked the most for me, that I could use
+frozen pretrained models and only train a small number of weights in
+between them to use them in new ways. Neither model was ever trained to know
+about the other.
+
+You can try it yourself too. The code is on
+[GitHub](https://github.com/RoshBeed/clip), I put the trained weights on
+[Hugging Face](https://huggingface.co/roshbeed/clip), and I wrapped a little
+search demo around them. Here it is with a photo of a cat against just the
+words "cat", "dog" and "plane", which is the "cat, dog or plane?" question
+from the start. There's no cat/dog/plane classifier anywhere, which is
+what's called **zero-shot classification**:
+
+![The demo's photo to caption search with my own captions.](figs/demo-cat.png){fig-align="center"}
+
+With Docker running, it's one command:
+
+```bash
+docker run --rm -p 8000:8000 roshb/clip
+```
+
+Then open <http://localhost:8000>. It downloads about 2.5 GB of models when
+it starts. Add `-v clip:/models` to keep them for next time. It runs on the processor (about 2 GB of
+memory), on Apple Silicon or Intel/AMD, and it needs internet because the
+photos come from COCO's site.
+
+It isn't the exact pair from this post. It's the smaller DINOv2-large and
+BGE-large pair, which gets the right caption first 53% of the time and the
+right photo first 39% of the time.
+
+## CLIP
+
+So those six steps are essentially **CLIP** (Contrastive Language–Image
+Pre-training), OpenAI's method from 2021. This is the paper's picture of it:
+
+![From Figure 1 of [Radford et al., 2021](https://arxiv.org/abs/2103.00020). Image from [openai/CLIP](https://github.com/openai/CLIP) (MIT licence).](figs/clip-paper-fig1-pretraining.png){width=80% fig-align="center"}
+
+The trapezoids are the two models, $I_1 \dots I_N$ and $T_1 \dots T_N$ are
+the projected, normalised vectors, and the grid is the similarity matrix with the
+right answers down the diagonal.
+
+The real CLIP trained both models from scratch on 400 million pairs. What
+I'm doing here is a lot smaller, keep two existing models frozen, train only
+1,835,009 numbers, and see how far that gets.

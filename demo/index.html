@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CLIP: learning which caption goes with which photo</title>
+<style>
+:root { --photo:#f4a582; --caption:#92c5de; --main:#b2182b; --ink:#222; --soft:#666; --line:#ddd; color-scheme:light; }
+* { box-sizing:border-box; }
+body { margin:0 auto; max-width:1040px; padding:24px 16px 48px; font:16px/1.5 system-ui, sans-serif; color:var(--ink); background:#fff; }
+h1 { font-size:26px; line-height:1.2; margin:0 0 4px; }
+h2 { font-size:17px; margin:0 0 8px; }
+p { margin:0 0 12px; }
+a { color:var(--main); }
+.soft { color:var(--soft); font-size:14px; }
+main { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:32px; margin-top:20px; }
+@media (max-width:720px) { main { grid-template-columns:minmax(0,1fr); gap:24px; } }
+#drop { display:flex; align-items:center; justify-content:center; min-height:220px; border:2px dashed var(--photo); border-radius:8px; cursor:pointer; text-align:center; padding:12px; }
+#drop.over { background:#fdf0ea; }
+#drop:focus-within { outline:3px solid var(--caption); outline-offset:2px; }
+#drop input { position:absolute; opacity:0; width:1px; height:1px; }
+#frame { position:relative; display:inline-block; line-height:0; overflow:hidden; }
+#frame img { max-width:100%; max-height:60vh; }
+#crop { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); border:2px solid #fff; box-shadow:0 0 0 9999px rgba(0,0,0,.45); }
+#samples { display:flex; gap:12px; margin:8px 0 16px; }
+#samples button { flex:1; min-width:0; margin:0; padding:0 0 4px; background:#fff; color:var(--ink); border:2px solid var(--line); overflow:hidden; }
+#samples button:hover:enabled { border-color:var(--photo); }
+#samples img { display:block; width:100%; aspect-ratio:1; object-fit:cover; margin-bottom:4px; }
+textarea { width:100%; font:inherit; padding:10px; border:2px solid var(--caption); border-radius:8px; resize:vertical; }
+button { font:inherit; font-weight:600; color:#fff; background:var(--main); border:0; border-radius:8px; padding:10px 18px; min-height:44px; margin:8px 0 16px; cursor:pointer; }
+button:disabled { opacity:.45; cursor:default; }
+ol { list-style:none; margin:0 0 12px; padding:0; }
+#scores li { padding:8px 0; border-bottom:1px solid var(--line); }
+.row { display:flex; justify-content:space-between; gap:12px; }
+.row span:first-child { overflow-wrap:anywhere; }
+.num { font-variant-numeric:tabular-nums; white-space:nowrap; }
+.bar { height:8px; margin-top:4px; background:#eee; border-radius:4px; overflow:hidden; }
+.bar i { display:block; height:100%; background:var(--caption); }
+.best .row { font-weight:600; }
+.best .bar i { background:var(--main); }
+#near li { padding:5px 0; }
+#near li:first-child { font-size:20px; font-weight:600; line-height:1.3; }
+#modes, #sets, #capsets { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+#modes button, #sets button, #capsets button { margin:4px 0 8px; background:#fff; color:var(--ink); border:2px solid var(--line); }
+#modes button[aria-pressed=true], #sets button[aria-pressed=true], #capsets button[aria-pressed=true] { border-color:var(--main); color:var(--main); }
+#promptmode { margin-top:20px; }
+#mine { border:2px dashed var(--photo); border-radius:8px; padding:12px; margin:4px 0 16px; }
+#mine.over { background:#fdf0ea; }
+#mine p { margin:8px 0 0; }
+#pick { display:inline-flex; align-items:center; min-height:44px; padding:8px 18px; font-weight:600; border:2px solid var(--photo); border-radius:8px; cursor:pointer; }
+#pick:focus-within { outline:3px solid var(--caption); outline-offset:2px; }
+#pick input { position:absolute; opacity:0; width:1px; height:1px; }
+#clear { margin:0 0 0 8px; background:none; color:var(--main); padding:10px; }
+#ask label { font-weight:600; }
+#ask div { display:flex; gap:8px; margin:8px 0 20px; }
+#ask input { flex:1; min-width:0; font:inherit; padding:10px; border:2px solid var(--caption); border-radius:8px; }
+#ask button { margin:0; white-space:nowrap; }
+#grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:16px; }
+@media (max-width:720px) { #sets span, #capsets span { width:100%; } #grid { grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; } }
+#grid img { display:block; width:100%; aspect-ratio:1; object-fit:cover; border-radius:6px; background:#eee; }
+#grid.ranked li:first-child img { outline:3px solid var(--main); }
+#status { min-height:24px; }
+#status.bad { color:var(--main); }
+[hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<h1>CLIP: learning which caption goes with which photo</h1>
+<p>Try a smaller version of the model from <a href="https://roshbeed.com/posts/2026-12-19-clip/">the blog post</a>. Give it a photo and it finds captions, or give it a prompt and it finds photos. It doesn't write or draw anything: it picks from 5,000 COCO test photos and their 25,000 captions, which it never trained on, or from captions and photos you add.</p>
+<div id="modes" role="group" aria-label="What to start from">
+  <button data-mode="photo" aria-pressed="true">Photo to caption</button>
+  <button data-mode="prompt" aria-pressed="false">Prompt to photo</button>
+</div>
+<p id="status" class="soft" role="status"></p>
+<main id="photomode">
+  <section>
+    <label id="drop">
+      <input id="file" type="file" accept="image/*" disabled>
+      <span id="hint">Choose a photo, or drop one here</span>
+      <span id="frame" hidden><img id="img" alt="Your photo"><span id="crop"></span></span>
+    </label>
+    <p id="cropnote" class="soft" hidden>The model only sees the bright square. Tap the photo to change it.</p>
+    <p style="margin:16px 0 0"><strong>Cat, dog or plane?</strong> This model was never trained as a classifier for them. It picks the caption closest to the photo.</p>
+    <p class="soft" style="margin:4px 0 0">Click a sample to try it:</p>
+    <div id="samples"></div>
+  </section>
+  <section>
+    <div id="capsets" role="group" aria-label="Which captions to search">
+      <span>Search in</span>
+      <button data-set="coco" aria-pressed="true">COCO captions</button>
+      <button data-set="mine" aria-pressed="false">My captions</button>
+    </div>
+    <div id="cococaps">
+      <ol id="near"></ol>
+      <p class="soft" id="nearnote">Choose a photo to see its closest captions.</p>
+    </div>
+    <div id="mycaps" hidden>
+      <h2><label for="caps">One caption per line</label></h2>
+      <textarea id="caps" rows="4">cat
+dog
+plane</textarea>
+      <button id="go" disabled>Score captions</button>
+      <div id="result" hidden>
+        <ol id="scores"></ol>
+        <p id="explain" class="soft"></p>
+      </div>
+    </div>
+  </section>
+</main>
+<section id="promptmode" hidden>
+  <div id="sets" role="group" aria-label="Which photos to search">
+    <span>Search in</span>
+    <button data-set="coco" aria-pressed="true">COCO photos</button>
+    <button data-set="mine" aria-pressed="false">My photos</button>
+  </div>
+  <div id="mine" hidden>
+    <label id="pick">Add photos<input id="files" type="file" accept="image/*" multiple disabled></label><button id="clear" hidden>Remove all</button>
+    <p class="soft" id="minenote"></p>
+  </div>
+  <form id="ask">
+    <label for="prompt">Describe a photo</label>
+    <div><input id="prompt" type="text" maxlength="300" placeholder="a cat asleep on a laptop" autocomplete="off"><button id="find" disabled>Find photos</button></div>
+  </form>
+  <div id="found" hidden><ol id="grid"></ol><p class="soft" id="foundnote"></p></div>
+</section>
+<script>
+const $ = id => document.getElementById(id);
+let emb = null, typical = null, ready = false, turn = 0;
+const scale = () => `A photo and its own caption typically get about ${typical.match.toFixed(2)}, and an unrelated pair about ${typical.other.toFixed(2)}.`;
+
+function say(text, bad) { $("status").textContent = text; $("status").className = bad ? "bad" : "soft"; }
+
+async function post(url, body) {
+  let r;
+  try { r = await fetch(url, { method: "POST", body }); }
+  catch { throw new Error("Can't reach the container. Check that it's still running."); }
+  const out = await r.json();
+  if (!r.ok) throw Object.assign(new Error(out.error), { badInput: r.status < 500 });
+  return out;
+}
+
+function line(text, num) {
+  const li = document.createElement("li"), row = document.createElement("div");
+  row.className = "row";
+  for (const [t, c] of [[text, ""], [num, "num"]]) {
+    const s = document.createElement("span"); s.textContent = t; s.className = c; row.append(s);
+  }
+  li.append(row);
+  return li;
+}
+
+async function run(job) {
+  const mine = ++turn;
+  $("go").disabled = $("find").disabled = true;
+  try { await job(() => mine === turn); if (mine === turn) say(""); }
+  catch (e) { if (mine === turn) say(e.message, true); }
+  if (mine === turn) { $("go").disabled = !emb; $("find").disabled = !ready; }
+}
+
+async function scoreCaptions(current) {
+  const captions = $("caps").value.split("\n").map(s => s.trim()).filter(Boolean);
+  if (!captions.length) throw new Error("Write at least one caption.");
+  say("Scoring captions…");
+  const out = await post("/api/score", JSON.stringify({ emb, captions }));
+  if (!current()) return;
+  out.sort((a, b) => b.cos - a.cos);
+  const many = out.length > 1;
+  $("scores").replaceChildren(...out.map((o, i) => {
+    const li = line(o.text, (many ? (o.share * 100).toFixed(o.share < .1 || o.share > .9 ? 1 : 0) + "%  ·  " : "") + o.cos.toFixed(2));
+    if (many) {
+      const bar = document.createElement("div"), fill = document.createElement("i");
+      bar.className = "bar"; fill.style.width = o.share * 100 + "%"; bar.append(fill); li.append(bar);
+      if (i === 0) li.className = "best";
+    }
+    return li;
+  }));
+  $("explain").textContent =
+    (many ? "The percentage is the softmax over your captions, so it always adds up to 100%, even when none of them fit. " : "") +
+    `The ${many ? "second" : ""} number is the cosine similarity, which tells you if the caption fits at all. `.replace("  ", " ") +
+    scale();
+  $("result").hidden = false;
+}
+
+const SAMPLES = ["cat", "dog", "plane"], sampled = {};
+async function readSample(word) {                 // both modes use the samples, so each is encoded once
+  return sampled[word] ??= await post("/api/photo", await (await fetch(`/samples/${word}.jpg`)).blob());
+}
+
+function usePhoto(read) {
+  run(async current => {
+    say("Looking at the photo…");
+    const p = await read();
+    if (!current()) return;
+    emb = p.emb;
+    $("img").src = p.preview;
+    const side = Math.min(p.w, p.h) * 224 / 256;
+    $("crop").style.width = side / p.w * 100 + "%";
+    $("crop").style.height = side / p.h * 100 + "%";
+    $("hint").hidden = true; $("frame").hidden = $("cropnote").hidden = false;
+    $("near").replaceChildren(...p.near.map(n => line(n.text, n.cos.toFixed(2))));
+    $("nearnote").textContent = "From the 25,000 COCO test captions, closest first. The number is the cosine similarity. " + scale();
+    $("result").hidden = true;
+    if (!$("mycaps").hidden && $("caps").value.trim()) await scoreCaptions(current);
+  });
+}
+
+const MAX_PHOTOS = 100;
+let set = "coco";
+// {emb, src, text}, held only in this page. A sample gets its emb on the first search.
+let mine = SAMPLES.map(w => ({ sample: w, src: `/samples/${w}.jpg`, text: `Sample: ${w}` }));
+
+function showGrid(items, note) {                  // items: {src, text}, plus url to link to and cos once ranked
+  const ranked = items.some(o => o.cos !== undefined);
+  $("grid").replaceChildren(...items.map(o => {
+    const li = document.createElement("li"), img = document.createElement("img");
+    img.referrerPolicy = "no-referrer"; img.src = o.src; img.alt = o.text;
+    if (o.url) {
+      const a = document.createElement("a");
+      a.href = o.url; a.target = "_blank"; a.rel = "noreferrer"; a.append(img); li.append(a);
+    } else li.append(img);
+    if (ranked) {
+      const n = document.createElement("span");
+      n.className = "num"; n.textContent = o.cos.toFixed(2); li.append(n);
+    }
+    return li;
+  }));
+  $("grid").className = ranked ? "ranked" : "";
+  $("foundnote").textContent = note;
+  $("found").hidden = !items.length;
+}
+
+function showMine() {
+  $("clear").hidden = !mine.length;
+  $("minenote").textContent = (mine.length ? `${mine.length} photo${mine.length > 1 ? "s" : ""}${mine.some(p => p.sample) ? `, including ${SAMPLES.length} samples` : ""}. ` : `Add up to ${MAX_PHOTOS} photos, then describe one. `) +
+    "Photos you add are kept only in this page, and they're gone when you reload it.";
+  showGrid(mine, "Not ranked yet. Describe a photo above to rank these.");
+}
+
+async function searchPhotos(current) {
+  const prompt = $("prompt").value.trim(), own = set === "mine";
+  if (own && !mine.length) throw new Error("Add some photos first.");
+  if (!prompt) throw new Error("Write a prompt first.");
+  say("Finding photos…");
+  if (own) for (const p of mine) p.emb ??= (await readSample(p.sample)).emb;
+  const out = await post("/api/search", JSON.stringify(own ? { prompt, embs: mine.map(p => p.emb) } : { prompt }));
+  if (!current()) return;
+  const note = "closest first. The number is the cosine similarity. " + scale();
+  if (own) showGrid(out.map(o => ({ ...mine[o.i], cos: o.cos })), "Your photos, " + note);
+  else showGrid(out.map(o => ({ ...o, src: o.url })), "From the 5,000 COCO test photos, " + note);
+}
+
+function addMine(files) {
+  if (!files.length || $("files").disabled) return;
+  const locked = [...$("modes").children, ...$("sets").querySelectorAll("button"), $("files"), $("clear")];
+  run(async current => {
+    const skipped = [], room = MAX_PHOTOS - mine.length, todo = Math.min(files.length, room), start = Date.now();
+    locked.forEach(x => x.disabled = true);
+    try {
+      for (const [n, file] of files.slice(0, room).entries()) {
+        const left = n ? Math.round((Date.now() - start) / n * (todo - n) / 1000) : 0;
+        say(`Reading photo ${n + 1} of ${todo}…` + (left > 5 ? ` About ${left < 60 ? left + " seconds" : Math.ceil(left / 60) + " min"} left.` : ""));
+        try {
+          const p = await post("/api/photo", file);
+          mine.push({ emb: p.emb, src: p.preview, text: file.name });
+          showMine();
+        } catch (e) { if (!e.badInput) throw e; skipped.push(file.name); }
+      }
+    } finally { locked.forEach(x => x.disabled = false); }
+    if (mine.length && $("prompt").value.trim()) await searchPhotos(current);
+    const problems = [];
+    if (skipped.length) problems.push(`Couldn't read ${skipped.join(", ")}.`);
+    if (files.length > room) problems.push(`Only ${MAX_PHOTOS} photos fit, so ${files.length - room} were left out.`);
+    if (problems.length) throw new Error(problems.join(" "));
+  });
+}
+
+$("ask").onsubmit = e => { e.preventDefault(); run(searchPhotos); };
+$("files").onchange = e => { addMine([...e.target.files]); e.target.value = ""; };
+$("clear").onclick = () => run(async () => { mine = []; showMine(); });   // run() also cancels a search in flight
+$("mine").ondragover = e => { e.preventDefault(); $("mine").classList.add("over"); };
+$("mine").ondragleave = () => $("mine").classList.remove("over");
+$("mine").ondrop = e => { e.preventDefault(); $("mine").classList.remove("over"); addMine([...e.dataTransfer.files]); };
+for (const b of $("sets").querySelectorAll("button")) b.onclick = () => {
+  if (b.dataset.set === set) return;
+  set = b.dataset.set;
+  for (const x of $("sets").querySelectorAll("button")) x.setAttribute("aria-pressed", x === b);
+  $("mine").hidden = set !== "mine";
+  if (set === "mine") showMine(); else showGrid([], "");
+  run(async current => { if ($("prompt").value.trim() && (set === "coco" || mine.length)) await searchPhotos(current); });
+};
+for (const b of $("capsets").querySelectorAll("button")) b.onclick = () => {
+  for (const x of $("capsets").querySelectorAll("button")) x.setAttribute("aria-pressed", x === b);
+  const own = b.dataset.set === "mine";
+  $("mycaps").hidden = !own; $("cococaps").hidden = own;
+  if (own && emb && $("caps").value.trim()) run(scoreCaptions);
+};
+for (const w of SAMPLES) {
+  const b = document.createElement("button"), img = document.createElement("img");
+  img.src = `/samples/${w}.jpg`; img.alt = ""; b.append(img, w[0].toUpperCase() + w.slice(1));
+  b.disabled = true;                              // until the models are ready
+  b.onclick = () => usePhoto(() => readSample(w));
+  $("samples").append(b);
+}
+const addPhoto = file => { if (file && ready) usePhoto(() => post("/api/photo", file)); };
+for (const b of $("modes").children) b.onclick = () => {
+  for (const x of $("modes").children) x.setAttribute("aria-pressed", x === b);
+  $("photomode").hidden = b.dataset.mode !== "photo";
+  $("promptmode").hidden = b.dataset.mode !== "prompt";
+};
+
+$("file").onchange = e => { addPhoto(e.target.files[0]); e.target.value = ""; };
+$("go").onclick = () => run(scoreCaptions);
+$("drop").ondragover = e => { e.preventDefault(); $("drop").classList.add("over"); };
+$("drop").ondragleave = () => $("drop").classList.remove("over");
+$("drop").ondrop = e => { e.preventDefault(); $("drop").classList.remove("over"); addPhoto(e.dataTransfer.files[0]); };
+
+(async function wait() {
+  try {
+    const s = await (await fetch("/api/status")).json();
+    if (s.error) { say(s.error, true); return; }
+    if (s.ready) {
+      typical = s.typical; ready = true;
+      for (const x of [$("file"), $("files"), $("find"), ...$("samples").children]) x.disabled = false;
+      say(""); return;
+    }
+    say("The models are loading. The first time, they download from Hugging Face, which can take a few minutes. This page will be ready on its own.");
+  } catch { say("Can't reach the container. Check that it's still running.", true); }
+  setTimeout(wait, 2000);
+})();
+</script>
+</body>
+</html>

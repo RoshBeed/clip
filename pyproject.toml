@@ -1,0 +1,15 @@
+[project]
+name = "clip"
+version = "0.1.0"
+description = "CLIP's loss on two frozen models: learning which caption goes with which photo"
+requires-python = ">=3.11"
+dependencies = [
+    "torch~=2.16.0",
+    "matplotlib~=3.11.2",
+    "jupyter~=1.1.1",
+    "numpy~=2.4.6",
+    "transformers~=5.27.1",
+    "sentence-transformers~=6.3.0",
+    "safetensors~=0.8.0",
+    "pillow~=13.0.0",
+]
