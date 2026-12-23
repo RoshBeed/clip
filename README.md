@@ -1,17 +1,12 @@
 # CLIP: learning which caption goes with which photo
 
+[![Docker image](https://github.com/RoshBeed/clip/actions/workflows/docker.yml/badge.svg?branch=main)](https://github.com/RoshBeed/clip/actions/workflows/docker.yml)
+
 The code behind [the post on my site](https://roshbeed.com/posts/2026-12-19-clip/), which explains how it all works one step at a time. This repo has the demo, the training code and the setup that puts the demo on Docker Hub.
 
 CLIP trains an image model and a text model so that each photo is closer to its own caption than to the other captions, and each caption is closer to its own photo. Here both models are existing ones and stay frozen. The only trained parts are two matrices, which project photos and captions into a shared space of 256 numbers, and a temperature.
 
-On the 5,000 photos and 25,000 captions of the COCO test split (Karpathy's), none of them seen in training:
-
-| Photos | Captions | Right caption first | Right photo first |
-|---|---|---|---|
-| DINOv2-giant | Qwen3-Embedding-8B | 59.9% | 43.6% |
-| DINOv2-large | BGE-large | 53.3% | 39.0% |
-
-The first pair is the one in the post. The second is much smaller, and it's what the demo runs.
+On the 5,000 photos and 25,000 captions of the COCO test split (Karpathy's), none of them seen in training, the model in the post puts a right caption first for 59.9% of the photos and the right photo first for 43.6% of the captions. It uses DINOv2-giant for the photos and Qwen3-Embedding-8B for the captions.
 
 ## Try the demo
 
@@ -25,7 +20,36 @@ Then open http://localhost:8000. Give it a photo to find the closest captions, o
 
 ![The demo scoring a photo of a cat against the words cat, dog and plane](figs/demo-cat.png)
 
-The trained weights for both pairs are at [huggingface.co/roshbeed/clip](https://huggingface.co/roshbeed/clip), with an example of using them from Python.
+The trained weights for the post's pair and the demo's smaller pair are at [huggingface.co/roshbeed/clip](https://huggingface.co/roshbeed/clip), with an example of using them from Python.
+
+## Which encoders work best?
+
+I trained every pair of three photo models and four caption models with the same settings, for 30 epochs each:
+
+| Photos | Captions | Right caption first | Right photo first |
+|---|---|---|---|
+| DINOv2-giant | Qwen3-Embedding-8B | 58.9% | 43.8% |
+| DINOv2-large | Qwen3-Embedding-8B | 57.7% | 42.0% |
+| DINOv2-giant | Qwen3-Embedding-4B | 56.9% | 42.7% |
+| DINOv2-large | Qwen3-Embedding-4B | 55.4% | 41.1% |
+| DINOv2-giant | BGE-large | 54.8% | 41.3% |
+| DINOv2-large | BGE-large | 53.3% | 39.0% |
+| DINOv2-small | Qwen3-Embedding-8B | 49.5% | 35.5% |
+| DINOv2-giant | MiniLM | 49.5% | 37.2% |
+| DINOv2-small | Qwen3-Embedding-4B | 47.5% | 33.9% |
+| DINOv2-large | MiniLM | 47.3% | 34.5% |
+| DINOv2-small | BGE-large | 44.5% | 32.0% |
+| DINOv2-small | MiniLM | 37.8% | 27.3% |
+
+A bigger model on either side helped every time. The demo runs DINOv2-large with BGE-large, which is small enough for a laptop.
+
+The top pair is the same one as in the post. It scores 58.9% and 43.8% here instead of 59.9% and 43.6% because the post's version trained for 50 epochs, not 30. Each run keeps its best epoch on the validation photos, which was epoch 26 here and epoch 45 in the post.
+
+![Bar charts of the test scores for all 12 pairs](figs/wandb-test-r1.png)
+
+These are the same 12 runs in Weights & Biases as they trained. The legends only have room for 8 of them.
+
+![Validation recall, training loss and temperature over 30 epochs for all 12 pairs](figs/wandb-curves.png)
 
 ## What's here
 
