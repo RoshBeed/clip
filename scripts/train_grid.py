@@ -41,7 +41,7 @@ def main(img_tags, txt_tags):
                 continue
             txt = captions(tt).half().to(DEV)
             t0 = time.time()
-            r = run(img, txt, split, "cls+mean", 4096, 2e-3)
+            r = run(img, txt, split, "cls+mean", 4096, 2e-3, group="grid", name=f"{iname} + {tname}")
             grid[(iname, tname)] = r
             torch.save(grid, grid_f)
             print(f"{iname:>14} + {tname:<10} test5k i2t@1 {r['test5k']['i2t@1']:.3f} t2i@1 {r['test5k']['t2i@1']:.3f}"

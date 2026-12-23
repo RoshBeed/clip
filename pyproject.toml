@@ -10,4 +10,5 @@ dependencies = [
     "sentence-transformers~=6.3.0",
     "safetensors~=0.8.0",
     "pillow~=13.0.0",
+    "wandb~=0.32.0",
 ]

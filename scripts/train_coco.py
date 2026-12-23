@@ -5,6 +5,7 @@ A small sweep, every run picked by validation only (test is touched once per run
   batch / lr:    256 / 3e-4, 1024 / 1e-3, 4096 / 2e-3   (AdamW, weight decay 0.1)
 Each run keeps the epoch with the best validation recall (sum of the six recalls), so overfitting
 can't leak into the result. Every image gets one random caption of its five per epoch.
+Each run is also logged to Weights & Biases.
 
     uv run python scripts/train_coco.py large      -> data/coco/runs_large.pt
     uv run python scripts/train_coco.py small      -> data/coco/runs_small.pt
@@ -15,6 +16,7 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import wandb
 
 COCO = Path(__file__).resolve().parent.parent / "data" / "coco"
 DEV = "mps" if torch.backends.mps.is_available() else "cpu"
@@ -60,8 +62,10 @@ def recall_1k(model, img, txt):
     return {k: sum(f[k] for f in folds) / len(folds) for k in folds[0]}
 
 
-def run(img, txt, split, feature, batch, lr, epochs=30, wd=0.1, seed=0):
+def run(img, txt, split, feature, batch, lr, group, name, epochs=30, wd=0.1, seed=0):
     torch.manual_seed(seed)
+    log = wandb.init(project="clip", group=group, name=name,
+                     config=dict(feature=feature, batch=batch, lr=lr, epochs=epochs, wd=wd, seed=seed))
     tr, va, te = (torch.tensor(split[k], device=DEV) for k in ("train", "val", "test"))
     model = CLIP(img.shape[1], txt.shape[-1]).to(DEV)
     untrained = recall(model, img[te], txt[te].float())
@@ -80,10 +84,14 @@ def run(img, txt, split, feature, batch, lr, epochs=30, wd=0.1, seed=0):
             losses.append(loss.item())
         r = recall(model, img[va], txt[va].float())
         val.append(dict(epoch=ep, train_loss=sum(losses) / len(losses), tau=1 / model.t.exp().item(), **r))
+        log.log({"epoch": ep, "train/loss": val[-1]["train_loss"], "train/tau": val[-1]["tau"],
+                 **{f"val/{k}": v for k, v in r.items()}})
         if r["rsum"] > best[0]:
             best = (r["rsum"], ep, {k: v.detach().clone() for k, v in model.state_dict().items()})
     model.load_state_dict(best[2])
     test5k, test1k = recall(model, img[te], txt[te].float()), recall_1k(model, img[te], txt[te].float())
+    log.summary.update({"best_epoch": best[1], **{f"test/{k}": v for k, v in test5k.items()}})
+    log.finish()
     return dict(feature=feature, batch=batch, lr=lr, wd=wd, epochs=epochs, best_epoch=best[1],
                 best_val=best[0], val=val, untrained=untrained, test5k=test5k, test1k=test1k,
                 state={k: v.cpu() for k, v in best[2].items()})
@@ -99,7 +107,7 @@ def main(tag):
         img = img.to(DEV)
         for batch, lr in [(256, 3e-4), (1024, 1e-3), (4096, 2e-3)]:
             t0 = time.time()
-            r = run(img, txt, E["split"], feature, batch, lr)
+            r = run(img, txt, E["split"], feature, batch, lr, group=f"sweep-{tag}", name=f"{feature} batch {batch} lr {lr:g}")
             runs.append(r)
             print(f"{tag} {feature:>8} batch {batch:>4} lr {lr:g}: best epoch {r['best_epoch']:>2}  "
                   f"val rsum {r['best_val']:.3f}  test5k i2t@1 {r['test5k']['i2t@1']:.3f} t2i@1 {r['test5k']['t2i@1']:.3f}  "
