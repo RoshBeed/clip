@@ -63,6 +63,8 @@ I trained all 12 pairs of three photo models and four caption models for 30 epoc
 
 The demo runs DINOv2-large with BGE-large. The top pair is the one in the post, which scores slightly differently because it trained for 50 epochs.
 
+These charts are from the [Weights & Biases report](https://forge.coreweave.com/wandb/roshbeed/clip-runs/reports/Frozen-encoder-grid:-3-photo-models-x-4-caption-models--VmlldzoxODQ2OTQwNg==?accessToken=oxuqjx60grp549zt5nl7s3jmoobkojxkkutxh2jmo8zp776h1bwadx6n9i1nrbes), where you can explore all 12 runs.
+
 ![Bar charts of the test scores for all 12 pairs](figs/wandb-test-r1.png)
 
 ![Validation recall, training loss and temperature over 30 epochs for all 12 pairs](figs/wandb-curves.png)
