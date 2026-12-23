@@ -8,6 +8,30 @@ CLIP trains an image model and a text model so that each photo is closer to its 
 
 On the 5,000 photos and 25,000 captions of the COCO test split (Karpathy's), none of them seen in training, the model in the post puts a right caption first for 59.9% of the photos and the right photo first for 43.6% of the captions. It uses DINOv2-giant for the photos and Qwen3-Embedding-8B for the captions.
 
+## The model
+
+This is all of it, including the loss. `I_f` and `T_f` are what the frozen photo and caption models output for a batch of matching pairs, so the right answers are on the diagonal of the grid of scores.
+
+```python
+class CLIP(nn.Module):
+    def __init__(self, d_img=1024, d_txt=1024, d_e=256, tau=0.07):
+        super().__init__()
+        self.W_i = nn.Linear(d_img, d_e, bias=False)
+        self.W_t = nn.Linear(d_txt, d_e, bias=False)
+        self.t = nn.Parameter(torch.tensor(math.log(1 / tau)))
+
+    def embed(self, I_f, T_f):
+        return F.normalize(self.W_i(I_f), dim=-1), F.normalize(self.W_t(T_f.float()), dim=-1)   # captions kept fp16
+
+    def forward(self, I_f, T_f):
+        I_e, T_e = self.embed(I_f, T_f)
+        logits = I_e @ T_e.T * self.t.exp()
+        labels = torch.arange(len(I_f), device=I_f.device)
+        return (F.cross_entropy(logits, labels) + F.cross_entropy(logits.T, labels)) / 2, logits
+```
+
+For the pair in the post, `d_img` is 3,072 and `d_txt` is 4,096, which makes 1,835,009 trained numbers. The training loop around it is in [`scripts/train_post.py`](scripts/train_post.py).
+
 ## Try the demo
 
 ```bash
