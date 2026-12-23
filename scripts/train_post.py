@@ -10,7 +10,7 @@ Settings come from the sweep (scripts/train_coco.py), picked on validation:
 batch 4096, AdamW lr 2e-3, weight decay 0.1, embedding width 256, 50 epochs, one random caption
 per photo per epoch, keep the epoch with the best validation recall.
 
-Writes what clip.qmd reads:
+Writes what the post and export_hf.py read:
   data/coco/run.pt       hist (per step), val (per epoch), test, state, untrained_state,
                          best_epoch, snaps (before training + every epoch), settings
   data/coco/post_emb.pt  the 5,000 test photos only: names, img, txt, caps, split, pick

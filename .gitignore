@@ -1,16 +1,10 @@
 .venv/
 __pycache__/
-.ipynb_checkpoints/
-.quarto/
-*_files/
-/*.html
 .DS_Store
 .env*
 !.env.schema
 
 # downloaded or generated: COCO's captions, the cached embeddings and the trained weights
 data/
-# drawn when clip.qmd renders, or downloaded by train_post.py
-figs/*.gif
-figs/thumbnail.png
+# the post's example photos, downloaded by train_post.py
 figs/photos/
