@@ -14,7 +14,7 @@ Writes what the post and export_hf.py read:
   data/coco/run.pt       hist (per step), val (per epoch), test, state, untrained_state,
                          best_epoch, snaps (before training + every epoch), settings
   data/coco/post_emb.pt  the 5,000 test photos only: names, img, txt, caps, split, pick
-and downloads the 5 example photos into figs/photos/.
+and downloads the 5 example photos into figs/photos/. Every step and epoch is also logged to Weights & Biases.
 """
 import math, re, urllib.request
 from pathlib import Path
@@ -22,6 +22,7 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import wandb
 
 ROOT = Path(__file__).resolve().parent.parent
 COCO = ROOT / "data" / "coco"
@@ -73,6 +74,8 @@ def main(tag="large", txt_tag=None, feat="clsmean", epochs=50, batch=4096, lr=2e
     untrained_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=wd)
     best, hist, val, step = (-1, -1, None), [], [], 0
+    settings = dict(tag=tag, txt_tag=txt_tag, feat=feat, epochs=epochs, batch=batch, lr=lr, wd=wd, seed=seed, n_train=len(tr))
+    log = wandb.init(project="clip", group="post", name=f"{tag} + {txt_tag}" if txt_tag else tag, config=settings)
 
     def take(done):
         return dict(step=step, epoch=done, t=model.t.item(),
@@ -99,6 +102,7 @@ def main(tag="large", txt_tag=None, feat="clsmean", epochs=50, batch=4096, lr=2e
                                  acc=(logits.argmax(1) == torch.arange(len(idx), device=DEV)).float().mean().item(),
                                  pos=sim.diagonal().mean().item(), neg=sim[off].mean().item(),
                                  tau=1 / model.t.exp().item()))
+            log.log({f"train/{k}": hist[-1][k] for k in ("loss", "acc", "pos", "neg", "tau")}, step=step)
             step += 1
         snap.append(take(ep + 1))
         with torch.no_grad():
@@ -106,6 +110,8 @@ def main(tag="large", txt_tag=None, feat="clsmean", epochs=50, batch=4096, lr=2e
             vl, tl = mean_loss(va), mean_loss(tr[torch.randperm(len(tr), device=DEV)[:5 * batch]])
         rsum = sum(r.values())
         val.append(dict(epoch=ep, val_loss=vl, train_loss=tl, rsum=rsum, **r))
+        log.log({"epoch": ep, "val/loss": vl, "val/train_loss": tl, "val/rsum": rsum,
+                 **{f"val/{k}": v for k, v in r.items()}}, step=step - 1)   # same step as the epoch's last batch
         if rsum > best[0]:
             best = (rsum, ep, {k: v.detach().clone() for k, v in model.state_dict().items()})
         print(f"epoch {ep:>2}  train {tl:.3f}  val {vl:.3f}  i2t@1 {r['i2t@1']:.3f}  t2i@1 {r['t2i@1']:.3f}  "
@@ -118,9 +124,11 @@ def main(tag="large", txt_tag=None, feat="clsmean", epochs=50, batch=4096, lr=2e
     rand.update({f"t2i@{k}": k / n for k in (1, 5, 10)})
     test = dict(random=rand, untrained=untrained, trained=trained)
     print("test", test)
+    log.summary.update({"best_epoch": best[1], **{f"test/{k}": v for k, v in trained.items()}})
+    log.finish()
     torch.save(dict(hist=hist, val=val, test=test, state={k: v.cpu() for k, v in model.state_dict().items()},
                     untrained_state=untrained_state, best_epoch=best[1], snaps=snap,
-                    settings=dict(tag=tag, txt_tag=txt_tag, feat=feat, epochs=epochs, batch=batch, lr=lr, wd=wd, seed=seed, n_train=len(tr))),
+                    settings=settings),
                COCO / "run.pt")
 
     # the post only needs the test photos

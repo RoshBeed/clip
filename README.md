@@ -71,6 +71,8 @@ Then train, which takes a few minutes:
 uv run python scripts/train_post.py giant
 ```
 
+The training scripts log to a [Weights & Biases](https://wandb.ai) project called `clip`: the loss and temperature as they train, and recall on the validation photos after each epoch. `train_post.py` logs every step, with the average score of the matching and non-matching pairs too. Sign in once with `uv run wandb login`, or put `WANDB_MODE=disabled` in front of the command to train without it.
+
 For something lighter, use `large` or `small` instead of `giant` in both scripts. `small` is DINOv2-small and MiniLM.
 
 ## Licence
