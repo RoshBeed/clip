@@ -2,7 +2,8 @@
 
 Fetches each image from images.cocodataset.org into memory, encodes it and throws it away, so
 the 19 GB of photos never touch the disk. If train2014.zip / val2014.zip are in data/coco, it
-reads from those instead. The split comes from data/coco/dataset_coco.json (Karpathy; see the README). Train = train + restval (113,287), val 5,000, test 5,000.
+reads from those instead. The split comes from data/coco/dataset_coco.json, in
+https://cs.stanford.edu/people/karpathy/deepimagesent/caption_datasets.zip (Karpathy). Train = train + restval (113,287), val 5,000, test 5,000.
 Five captions per image (the first five; a few images have six or seven).
 
     uv run python scripts/embed_coco.py giant    # DINOv2-giant + Qwen3-Embedding-8B, the pair in the post -> data/coco/emb_giant.pt
