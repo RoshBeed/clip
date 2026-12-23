@@ -10,13 +10,11 @@ On the 5,000 photos and 25,000 captions of the COCO test split (Karpathy's), non
 
 ## Try the demo
 
-With Docker running:
-
 ```bash
 docker run --rm -p 8000:8000 roshb/clip
 ```
 
-Then open http://localhost:8000. Give it a photo to find the closest captions, or describe a photo to find the closest ones. It downloads about 2.5 GB of models each time it starts. To keep them for next time, add `-v clip:/models` before `roshb/clip`.
+Then open http://localhost:8000. Give it a photo to find the closest captions, or describe a photo to find the closest ones. It downloads about 2.5 GB of models when it starts.
 
 ![The demo scoring a photo of a cat against the words cat, dog and plane](figs/demo-cat.png)
 
@@ -61,20 +59,15 @@ These are the same 12 runs in Weights & Biases as they trained. The legends only
 - `scripts/export_hf.py`: packs the trained weights for Hugging Face.
 - `.github/workflows/docker.yml`: tests the demo and puts it on Docker Hub.
 
-## Build the demo
+## How it deploys
 
-```bash
-docker build -t clip-demo demo
-docker run --rm -p 8000:8000 clip-demo
-```
-
-When a change to `demo/` is pushed to `main`, a GitHub Action builds the image, starts it, checks its answers against the published embeddings and pushes it to [roshb/clip](https://hub.docker.com/r/roshb/clip) for Intel/AMD and Apple Silicon. Pull requests get the same build and check, without the push. It logs in with a Docker Hub access token stored as the `DOCKERHUB_TOKEN` repository secret.
+When a change to `demo/` is pushed to `main`, a GitHub Action builds the image, starts it, checks its answers against the published embeddings and pushes it to [roshb/clip](https://hub.docker.com/r/roshb/clip) for Intel/AMD and Apple Silicon. Pull requests get the same build and check, without the push.
 
 ## Train it yourself
 
-You need [uv](https://docs.astral.sh/uv/). I ran it on a Mac Studio with 32 GB of memory. It uses the Mac's GPU if there is one and the CPU otherwise. There's no CUDA support.
+I ran it on a Mac Studio with 32 GB of memory. It uses the Mac's GPU if there is one and the CPU otherwise. There's no CUDA support.
 
-Install the packages and get the captions and splits (37 MB):
+Get the captions and splits (37 MB):
 
 ```bash
 uv sync
@@ -95,7 +88,7 @@ Then train, which takes a few minutes:
 uv run python scripts/train_post.py giant
 ```
 
-The training scripts log to a [Weights & Biases](https://wandb.ai) project called `clip`: the loss and temperature as they train, and recall on the validation photos after each epoch. `train_post.py` logs every step, with the average score of the matching and non-matching pairs too. Sign in once with `uv run wandb login`, or put `WANDB_MODE=disabled` in front of the command to train without it.
+The training scripts log to a [Weights & Biases](https://wandb.ai) project called `clip`: the loss and temperature as they train, and recall on the validation photos after each epoch. `train_post.py` logs every step, with the average score of the matching and non-matching pairs too.
 
 For something lighter, use `large` or `small` instead of `giant` in both scripts. `small` is DINOv2-small and MiniLM.
 
